@@ -67,7 +67,7 @@ terax-control-protocol = { path = "crates/terax-control-protocol", features = ["
 terax-orchestrator = { path = "crates/terax-orchestrator" }
 terax-state = { path = "crates/terax-state" }
 terax-vt = { path = "crates/terax-vt", optional = true }
-parking_lot = { version = "0.12", optional = true }
+parking_lot = { version = "0.13", optional = true }
 portable-pty = "0.9"
 dirs = "7"
 log = "0.4"
