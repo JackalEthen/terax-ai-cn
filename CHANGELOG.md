@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.0.1-cn] - 2026-12-24
+
+### Changed
+- 基于上游 v1.0.1 重建，前端迁移至 SolidJS 2.0.4
+- 全量简体中文（zh-CN）界面翻译：2582 条词条，覆盖设置、编辑器、AI 面板、终端、源码管理与更新提示
+- 设置 → 外观新增语言切换（简体中文 / English），即时生效
+- 更新检查与下载指向 `JackalEthen/terax-ai-cn` Releases
+- 修复本地化后启动资源体积预算
+
 All notable changes to Terax 中文版. Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/) (pre-`1.0`, minor bumps may include breaking changes).
 
 ## [0.8.5] - 2026-07-23

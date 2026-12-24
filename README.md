@@ -47,7 +47,7 @@
 
 ## 项目简介
 
-Terax 是一款开源轻量级、终端优先的 AI 原生开发环境 (ADE)，基于 Tauri 2 + Rust 和 React 19 构建。它将原生 PTY 后端与 GPU 加速的块级终端相结合，集成了 AI 代理侧边面板（支持自带密钥或完全本地模型）、代码编辑器、文件资源管理器、源码管理（含 Git 图谱），以及网页预览面板。磁盘占用约 7-8 MB，无遥测，无需账号。
+Terax 是一款开源轻量级、终端优先的 AI 原生开发环境 (ADE)，基于 Tauri 2 + Rust 和 SolidJS 2.0 构建。它将原生 PTY 后端与 GPU 加速的块级终端相结合，集成了 AI 代理侧边面板（支持自带密钥或完全本地模型）、代码编辑器、文件资源管理器、源码管理（含 Git 图谱），以及网页预览面板。磁盘占用约 7-8 MB，无遥测，无需账号。
 
 ## 截图
 
@@ -144,7 +144,7 @@ Terax 是一款开源轻量级、终端优先的 AI 原生开发环境 (ADE)，�
 
 | 版本 | 说明 |
 |------|------|
-| **v0.9.0-cn**（当前） | 基于上游 v0.9.0 |
+| **v1.0.1-cn**（当前） | 基于上游 v1.0.1 |
 | 历史 | 见 [Releases](https://github.com/JackalEthen/terax-ai-cn/releases) |
 
 ### Windows 注意事项
@@ -191,7 +191,7 @@ cd src-tauri && cargo nextest run --locked                           # 或：car
 
 ## 技术栈
 
-Tauri 2 · Rust · `portable-pty` · libghostty · React 19 · TypeScript · Vite · CodeMirror 6 · Vercel AI SDK v6 · Tailwind v4 · shadcn/ui · Zustand
+Tauri 2 · Rust · `portable-pty` · libghostty · SolidJS 2.0 · TypeScript · Vite · CodeMirror 6 · Vercel AI SDK v6 · Tailwind v4 · shadcn/ui · Zustand
 
 ## 贡献
 

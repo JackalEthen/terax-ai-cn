@@ -1,6 +1,11 @@
 import type {
+  TeraxGhosttyGpuRenderState,
+  TeraxGhosttyLine,
   TeraxGhosttyLoadOptions,
   TeraxGhosttyKeyEvent,
+  TeraxGhosttyMemoryStats,
+  TeraxGhosttyRenderBase,
+  TeraxGhosttyRenderFormat,
   TeraxGhosttyRenderState,
   TeraxGhosttySearchStatus,
   TeraxGhosttySearchViewportSpan,
@@ -12,18 +17,20 @@ import type {
   TypedArrayConstructor,
   ViewCacheEntry,
 } from "./types";
+import { GPU_CELL_BYTES, GPU_CELL_WORDS } from "./gpuCells";
+import { GpuGlyphBatch } from "./gpuGlyphs";
 import { createViewCacheEntry, getCachedView } from "./viewCache";
 import type { GhosttyTerminalEvent } from "../types";
 
 export const ADAPTED_GHOSTTY_COMMIT =
-  "f426f6f181ba95f45d33f683fb754b6359d9e04f";
+  "58deb5fb92503433c9da25047f9e7932b0ef1a2c";
 export const ADAPTED_RESTTY_COMMIT =
   "7700b14a7643ba9240818209ef1e0aa90d83ad77";
 export const ADAPTED_GHOSTTY_WASM_SHA256 =
-  "b2305e15dcf4bac59eef3e25687444b9678b79b23cf90d5d62718acab61966e7";
+  "97c8f427e5b63e5ba1b4980e124a488be9ee29ccf8ccf2ca1475369ac317698a";
 
 export const ADAPTED_GHOSTTY_SCALAR_WASM_SHA256 =
-  "8e9d194130ee714c6ced2ab1ccaff751cad28eea9bb2355dd9844034abe67775";
+  "2baedf2001145f4fd952a21702a42cf8b364247d8bce0ff34c3b2af9b03d01cc";
 
 let wasmSimdAvailable: boolean | undefined;
 
@@ -55,11 +62,15 @@ const EVENT_HEADER_BYTES = 5;
 const SEARCH_STATUS_BYTES = 16;
 const SEARCH_VIEWPORT_SPAN_BYTES = 8;
 const MAX_EVENT_PAYLOAD_BYTES = 256 * 1024;
+const LINE_CHUNK_LINES = 64;
+const RECLAIM_DELAY_MS = 250;
 
 const requiredExports = [
   "memory",
   "restty_create_with_limits",
   "restty_destroy",
+  "restty_set_scrollback_limits",
+  "restty_scrollback_page_bytes",
   "restty_write",
   "restty_resize",
   "restty_set_pixel_size",
@@ -83,6 +94,7 @@ const requiredExports = [
   "restty_scrollbar_total",
   "restty_scrollbar_offset",
   "restty_scrollbar_len",
+  "restty_active_cursor_x",
   "restty_active_cursor_y",
   "restty_selection_set",
   "restty_semantic_markers_enable",
@@ -105,6 +117,7 @@ const requiredExports = [
   "restty_reset_palette",
   "restty_mode",
   "restty_mode_bits",
+  "restty_kitty_keyboard_flags",
   "restty_set_cursor_options",
   "restty_encode_key",
   "restty_key_output_ptr",
@@ -144,11 +157,31 @@ const requiredExports = [
   "restty_link_buffer_ptr",
   "restty_link_count",
   "restty_link_buffer_len",
+  "restty_set_render_format",
+  "restty_render_format",
+  "restty_gpu_cell_stride",
+  "restty_gpu_cells_ptr",
+  "restty_gpu_any_dirty",
+  "restty_gpu_epoch",
+  "restty_gpu_blinking_cells",
+  "restty_gpu_glyph_count",
+  "restty_gpu_glyph_overflow",
+  "restty_gpu_new_glyphs_ptr",
+  "restty_gpu_new_glyphs_len",
+  "restty_gpu_glyphs_ack",
+  "restty_gpu_glyphs_ptr",
+  "restty_gpu_glyphs_len",
+  "restty_line_cells_prepare",
+  "restty_line_cells_ptr",
+  "restty_line_cells_len",
+  "restty_line_cells_release",
 ] as const;
 
 const textDecoder = new TextDecoder();
 const emptyBytes = new Uint8Array(0);
 const emptyUint32 = new Uint32Array(0);
+// Empty batches own no WASM memory and remain valid across instances and growth.
+const emptyGlyphs = Object.freeze(new GpuGlyphBatch(emptyUint32));
 const emptyEvents: GhosttyTerminalEvent[] = [];
 
 type RenderViewCache = {
@@ -172,12 +205,28 @@ type RenderViewCache = {
   readonly linkOffsets: ViewCacheEntry<Uint32Array>;
   readonly linkLengths: ViewCacheEntry<Uint32Array>;
   readonly linkBytes: ViewCacheEntry<Uint8Array>;
+  readonly gpuCells: ViewCacheEntry<Uint8Array>;
+  readonly gpuCellWords: ViewCacheEntry<Uint32Array>;
+  readonly gpuNewGlyphs: ViewCacheEntry<Uint32Array>;
+  readonly gpuAllGlyphs: ViewCacheEntry<Uint32Array>;
 };
 
+/**
+ * A compiled Ghostty module. The module is compiled once and every terminal
+ * gets its own instance, hence its own linear memory: WebAssembly memory can
+ * grow but never shrink, so a private memory is the only way a closed terminal
+ * returns its scrollback to the operating system. Instantiating the compiled
+ * module is synchronous and takes about a millisecond or less.
+ */
 export class TeraxGhostty {
+  private readonly live = new Set<TeraxGhosttyInstance>();
+  private created = 0;
+  private reclaimBytes = 0;
+  private reclaimTimer: ReturnType<typeof setTimeout> | null = null;
+
   private constructor(
-    private readonly exports: TeraxGhosttyWasmExports,
-    private readonly memory: WebAssembly.Memory,
+    private readonly module: WebAssembly.Module,
+    private readonly options: TeraxGhosttyLoadOptions,
   ) {}
 
   static async load(
@@ -196,86 +245,225 @@ export class TeraxGhostty {
     }
 
     const fallback = response.clone();
-    const memoryRef: { current: WebAssembly.Memory | null } = {
-      current: null,
-    };
-    const imports = createImports(memoryRef, options);
+    let module: WebAssembly.Module;
     try {
-      const { instance } = await WebAssembly.instantiateStreaming(
-        response,
-        imports,
-      );
-      return TeraxGhostty.fromInstance(instance, memoryRef);
+      module = await WebAssembly.compileStreaming(response);
     } catch {
-      return TeraxGhostty.loadBytes(await fallback.arrayBuffer(), options);
+      module = await compileBytes(await fallback.arrayBuffer());
     }
+    return TeraxGhostty.fromModule(module, options);
   }
 
   static async loadBytes(
     bytes: ArrayBuffer,
     options: TeraxGhosttyLoadOptions = {},
   ): Promise<TeraxGhostty> {
-    if (bytes.byteLength === 0) {
-      throw new Error("Adapted Ghostty WASM is empty");
-    }
-    const memoryRef: { current: WebAssembly.Memory | null } = {
-      current: null,
-    };
-    const module = await WebAssembly.compile(bytes);
-    const instance = await WebAssembly.instantiate(
-      module,
-      createImports(memoryRef, options),
-    );
-    return TeraxGhostty.fromInstance(instance, memoryRef);
+    return TeraxGhostty.fromModule(await compileBytes(bytes), options);
   }
 
+  static fromModule(
+    module: WebAssembly.Module,
+    options: TeraxGhosttyLoadOptions = {},
+  ): TeraxGhostty {
+    const available = new Set(
+      WebAssembly.Module.exports(module).map((entry) => entry.name),
+    );
+    for (const name of requiredExports) {
+      if (!available.has(name)) {
+        throw new Error(`Missing adapted Ghostty WASM export: ${name}`);
+      }
+    }
+    return new TeraxGhostty(module, options);
+  }
+
+  /** The shared compiled module that every instance is created from. */
+  get compiledModule(): WebAssembly.Module {
+    return this.module;
+  }
+
+  /**
+   * A fresh instance with its own linear memory and no terminal. Dispose it to
+   * drop the memory; terminals created on it share that memory.
+   */
+  instantiate(): TeraxGhosttyInstance {
+    const holder: MemoryHolder = { current: null };
+    const instantiate = this.options.instantiate ?? defaultInstantiate;
+    const raw = instantiate(this.module, createImports(holder, this.options));
+    const exports = raw.exports as TeraxGhosttyWasmExports;
+    if (!(exports.memory instanceof WebAssembly.Memory)) {
+      throw new Error("Adapted Ghostty WASM does not export its memory");
+    }
+    holder.current = exports.memory;
+    const instance = new TeraxGhosttyInstance(this, exports, holder);
+    this.live.add(instance);
+    this.created += 1;
+    return instance;
+  }
+
+  /**
+   * A terminal in a private instance. Disposing the terminal disposes the
+   * instance, so nothing of it survives once the caller drops its references.
+   */
   createTerminal(
     cols: number,
     rows: number,
     options: TeraxGhosttyTerminalOptions = {},
   ): TeraxGhosttyTerminal {
-    return new TeraxGhosttyTerminal(
-      this.exports,
-      this.memory,
-      cols,
-      rows,
-      options,
-    );
-  }
-
-  getMemoryBytes(): number {
-    return this.memory.buffer.byteLength;
-  }
-
-  private static fromInstance(
-    instance: WebAssembly.Instance,
-    memoryRef: { current: WebAssembly.Memory | null },
-  ): TeraxGhostty {
-    const exports = instance.exports as TeraxGhosttyWasmExports;
-    for (const name of requiredExports) {
-      if (!(name in exports)) {
-        throw new Error(`Missing adapted Ghostty WASM export: ${name}`);
-      }
+    validateDimensions(cols, rows);
+    const instance = this.instantiate();
+    try {
+      return new TeraxGhosttyTerminal(instance, cols, rows, options, true);
+    } catch (error) {
+      instance.dispose();
+      throw error;
     }
-    memoryRef.current = exports.memory;
-    return new TeraxGhostty(exports, exports.memory);
+  }
+
+  /** Linear memory of every live instance, in bytes. */
+  getMemoryBytes(): number {
+    let total = 0;
+    for (const instance of this.live) total += instance.memoryBytes;
+    return total;
+  }
+
+  memoryStats(): TeraxGhosttyMemoryStats {
+    const instanceBytes: number[] = [];
+    let totalBytes = 0;
+    for (const instance of this.live) {
+      const bytes = instance.memoryBytes;
+      instanceBytes.push(bytes);
+      totalBytes += bytes;
+    }
+    return {
+      instanceCount: instanceBytes.length,
+      totalBytes,
+      instanceBytes,
+      instancesCreated: this.created,
+    };
+  }
+
+  /** @internal Called by `TeraxGhosttyInstance.dispose`. */
+  releaseInstance(instance: TeraxGhosttyInstance, bytes: number): void {
+    this.live.delete(instance);
+    this.scheduleReclaim(bytes);
+  }
+
+  private scheduleReclaim(bytes: number): void {
+    const reclaim =
+      this.options.reclaim === undefined
+        ? hintGarbageCollection
+        : this.options.reclaim;
+    if (reclaim === null || bytes <= 0) return;
+    this.reclaimBytes += bytes;
+    if (this.reclaimTimer !== null) return;
+    this.reclaimTimer = setTimeout(() => {
+      const pending = this.reclaimBytes;
+      this.reclaimBytes = 0;
+      this.reclaimTimer = null;
+      reclaim(pending);
+    }, this.options.reclaimDelayMs ?? RECLAIM_DELAY_MS);
+    unrefTimer(this.reclaimTimer);
+  }
+}
+
+type MemoryHolder = { current: WebAssembly.Memory | null };
+
+/**
+ * One WebAssembly instance and its linear memory. Dropping every reference to
+ * a disposed instance lets the engine free the memory.
+ */
+export class TeraxGhosttyInstance {
+  private liveExports: TeraxGhosttyWasmExports | null;
+  private owner: TeraxGhostty | null;
+  private holder: MemoryHolder | null;
+  private readonly terminals = new Set<TeraxGhosttyTerminal>();
+
+  constructor(
+    owner: TeraxGhostty,
+    exports: TeraxGhosttyWasmExports,
+    holder: MemoryHolder,
+  ) {
+    this.owner = owner;
+    this.liveExports = exports;
+    this.holder = holder;
+  }
+
+  get disposed(): boolean {
+    return this.liveExports === null;
+  }
+
+  get exports(): TeraxGhosttyWasmExports {
+    if (!this.liveExports) {
+      throw new Error("Adapted Ghostty instance has been disposed");
+    }
+    return this.liveExports;
+  }
+
+  /** `memory.buffer.byteLength`, or 0 once disposed. */
+  get memoryBytes(): number {
+    return this.liveExports ? this.liveExports.memory.buffer.byteLength : 0;
+  }
+
+  /** A terminal that shares this instance's linear memory. */
+  createTerminal(
+    cols: number,
+    rows: number,
+    options: TeraxGhosttyTerminalOptions = {},
+  ): TeraxGhosttyTerminal {
+    return new TeraxGhosttyTerminal(this, cols, rows, options, false);
+  }
+
+  /** @internal */
+  register(terminal: TeraxGhosttyTerminal): void {
+    this.terminals.add(terminal);
+  }
+
+  /** @internal */
+  forget(terminal: TeraxGhosttyTerminal): void {
+    this.terminals.delete(terminal);
+  }
+
+  /**
+   * Invalidates every terminal of the instance and drops its memory. No WASM
+   * code runs: the whole linear memory is released at once. Views that outlive
+   * the instance are detached and read as empty, but V8 keeps a memory alive
+   * while any view of it exists, so callers must not retain them.
+   */
+  dispose(): void {
+    const exports = this.liveExports;
+    if (!exports) return;
+    const bytes = exports.memory.buffer.byteLength;
+    this.liveExports = null;
+    for (const terminal of [...this.terminals]) terminal.invalidate();
+    this.terminals.clear();
+    if (this.holder) this.holder.current = null;
+    this.holder = null;
+    detachMemoryViews(exports.memory);
+    this.owner?.releaseInstance(this, bytes);
+    this.owner = null;
   }
 }
 
 export class TeraxGhosttyTerminal {
   private readonly cache: RenderViewCache = createRenderViewCache();
+  #memoryView: DataView | null = null;
   private readonly handle: number;
+  private exports: TeraxGhosttyWasmExports;
+  private memory: WebAssembly.Memory;
+  private instance: TeraxGhosttyInstance;
+  private readonly ownsInstance: boolean;
   private inputPointer = 0;
   private inputCapacity = 0;
   private readonly textEncoder = new TextEncoder();
+  private format: TeraxGhosttyRenderFormat = "soa";
   private disposed = false;
 
   constructor(
-    private readonly exports: TeraxGhosttyWasmExports,
-    private readonly memory: WebAssembly.Memory,
+    instance: TeraxGhosttyInstance,
     cols: number,
     rows: number,
     options: TeraxGhosttyTerminalOptions,
+    ownsInstance: boolean,
   ) {
     validateDimensions(cols, rows);
     const maxScrollbackBytes = normalizeLimit(
@@ -288,6 +476,10 @@ export class TeraxGhosttyTerminal {
       DEFAULT_SCROLLBACK_LINES,
       MAX_SCROLLBACK_LINES,
     );
+    this.instance = instance;
+    this.ownsInstance = ownsInstance;
+    this.exports = instance.exports;
+    this.memory = this.exports.memory;
     this.handle = this.exports.restty_create_with_limits(
       cols,
       rows,
@@ -297,6 +489,7 @@ export class TeraxGhosttyTerminal {
     if (!this.handle) {
       throw new Error("Failed to create adapted Ghostty terminal");
     }
+    instance.register(this);
   }
 
   get cols(): number {
@@ -362,13 +555,179 @@ export class TeraxGhosttyTerminal {
     );
   }
 
+  /**
+   * The linear memory this terminal lives in. `memory.buffer` is replaced (and
+   * the old buffer detached) whenever the memory grows; read it again after any
+   * call that can allocate. Do not retain it past `dispose()`.
+   */
+  get wasmMemory(): WebAssembly.Memory {
+    this.assertLive();
+    return this.memory;
+  }
+
+  /** Linear memory of the instance this terminal lives in, in bytes. */
+  get instanceMemoryBytes(): number {
+    this.assertLive();
+    return this.memory.buffer.byteLength;
+  }
+
+  /**
+   * Bytes of page memory the primary screen holds (scrollback plus the active
+   * area). A byte limit below this prunes history; at or above it does not.
+   */
+  scrollbackPageBytes(): number {
+    this.assertLive();
+    return this.exports.restty_scrollback_page_bytes(this.handle);
+  }
+
+  /**
+   * Changes the primary-screen scrollback limits. Lowering prunes complete
+   * historical pages immediately; raising only permits growth.
+   */
+  setScrollbackLimits(maxBytes: number, maxLines: number): void {
+    this.assertLive();
+    checkResult(
+      this.exports.restty_set_scrollback_limits(
+        this.handle,
+        clampInteger(maxBytes, 1, MAX_SCROLLBACK_BYTES),
+        clampInteger(maxLines, 1, MAX_SCROLLBACK_LINES),
+      ),
+      "set scrollback limits",
+    );
+  }
+
+  /** The cell format written by the next update. New terminals use `"soa"`. */
+  get renderFormat(): TeraxGhosttyRenderFormat {
+    return this.format;
+  }
+
+  /**
+   * Selects the per-cell format. Switching releases the previous format's
+   * buffers, invalidates every borrowed view and forces full damage on the
+   * next update (and a new glyph epoch when leaving the GPU format).
+   */
+  setRenderFormat(format: TeraxGhosttyRenderFormat): void {
+    this.assertLive();
+    if (format === this.format) return;
+    checkResult(
+      this.exports.restty_set_render_format(
+        this.handle,
+        format === "gpu" ? 1 : 0,
+      ),
+      "set render format",
+    );
+    this.format = format;
+  }
+
   updateRenderState(): TeraxGhosttyRenderState {
     this.assertLive();
+    this.assertFormat("soa", "updateRenderState");
     checkResult(
       this.exports.restty_render_update(this.handle),
       "update render state",
     );
     return this.readRenderState();
+  }
+
+  /**
+   * Updates the render state in the GPU format: one 16-byte record per cell
+   * (see `gpuCells.ts`), exact per-row dirtiness and interned glyph ids. The
+   * terminal must be in the `"gpu"` format (`setRenderFormat`).
+   */
+  updateGpuRenderState(): TeraxGhosttyGpuRenderState {
+    this.assertLive();
+    this.assertFormat("gpu", "updateGpuRenderState");
+    checkResult(
+      this.exports.restty_render_update(this.handle),
+      "update GPU render state",
+    );
+    return this.readGpuRenderState();
+  }
+
+  /**
+   * Glyphs interned since the last `acknowledgeGpuGlyphs()`, read now (the
+   * `newGlyphs` of an earlier state is a snapshot taken at its update).
+   * Borrowed; valid until the next call that can allocate.
+   */
+  pendingGpuGlyphs(): GpuGlyphBatch {
+    this.assertLive();
+    const length = this.exports.restty_gpu_new_glyphs_len(this.handle);
+    if (length === 0) return emptyGlyphs;
+    return new GpuGlyphBatch(
+      this.view(
+        this.cache.gpuNewGlyphs,
+        this.exports.restty_gpu_new_glyphs_ptr(this.handle),
+        length,
+        Uint32Array,
+      ),
+    );
+  }
+
+  /** Marks every glyph delivered by `newGlyphs` so far as consumed. */
+  acknowledgeGpuGlyphs(): void {
+    this.assertLive();
+    this.exports.restty_gpu_glyphs_ack(this.handle);
+  }
+
+  /**
+   * The complete glyph table of the current epoch, for rebuilding an id map
+   * (for example after a renderer is attached to an already-running terminal).
+   * Borrowed; valid until the next call that can allocate.
+   */
+  gpuGlyphTable(): GpuGlyphBatch {
+    this.assertLive();
+    const length = this.exports.restty_gpu_glyphs_len(this.handle);
+    if (length === 0) return emptyGlyphs;
+    return new GpuGlyphBatch(
+      this.view(
+        this.cache.gpuAllGlyphs,
+        this.exports.restty_gpu_glyphs_ptr(this.handle),
+        length,
+        Uint32Array,
+      ),
+    );
+  }
+
+  /**
+   * Reads buffer lines `firstLine..lastLine` (absolute, scrollback included)
+   * straight from the screen: the viewport and the render state are left
+   * untouched, in either render format. Lines past the end are omitted.
+   */
+  readLines(firstLine: number, lastLine: number): TeraxGhosttyLine[] {
+    this.assertLive();
+    if (
+      !Number.isSafeInteger(firstLine) ||
+      !Number.isSafeInteger(lastLine) ||
+      firstLine < 0 ||
+      lastLine < firstLine
+    ) {
+      return [];
+    }
+    const cols = this.cols;
+    const lines: TeraxGhosttyLine[] = [];
+    const total = this.scrollbar().total;
+    const last = Math.min(lastLine, total - 1);
+    for (let first = firstLine; first <= last; first += LINE_CHUNK_LINES) {
+      const chunkLast = Math.min(last, first + LINE_CHUNK_LINES - 1);
+      checkResult(
+        this.exports.restty_line_cells_prepare(this.handle, first, chunkLast),
+        "read buffer lines",
+      );
+      const length = this.exports.restty_line_cells_len(this.handle);
+      try {
+        if (length === 0) continue;
+        const pointer = this.exports.restty_line_cells_ptr(this.handle);
+        validateRange(this.memory.buffer, pointer, length * 4);
+        decodeLines(
+          new Uint32Array(this.memory.buffer, pointer, length),
+          cols,
+          lines,
+        );
+      } finally {
+        this.exports.restty_line_cells_release(this.handle);
+      }
+    }
+    return lines;
   }
 
   releaseRenderState(): void {
@@ -390,6 +749,9 @@ export class TeraxGhosttyTerminal {
       cellCapacity: this.exports.restty_cell_capacity(this.handle),
       rowCapacity: this.exports.restty_row_capacity(this.handle),
       renderStateResets: this.exports.restty_render_reset_count(this.handle),
+      renderFormat: this.format,
+      glyphCount: this.exports.restty_gpu_glyph_count(this.handle),
+      glyphEpoch: this.exports.restty_gpu_epoch(this.handle),
     };
   }
 
@@ -418,27 +780,27 @@ export class TeraxGhosttyTerminal {
 
     const events: GhosttyTerminalEvent[] = [];
     const pointer = this.exports.restty_events_ptr(this.handle);
-    validateRange(this.memory.buffer, pointer, length);
-    const bytes = new Uint8Array(this.memory.buffer, pointer, length);
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    let offset = 0;
+    const view = this.#recordView(pointer, length);
+    const end = pointer + length;
+    let offset = pointer;
     try {
-      while (offset < bytes.byteLength) {
-        if (bytes.byteLength - offset < EVENT_HEADER_BYTES) {
+      while (offset < end) {
+        if (end - offset < EVENT_HEADER_BYTES) {
           throw new Error("Truncated Ghostty semantic event header");
         }
-        const type = bytes[offset];
+        const type = view.getUint8(offset);
         const payloadLength = view.getUint32(offset + 1, true);
         offset += EVENT_HEADER_BYTES;
         if (
           payloadLength > MAX_EVENT_PAYLOAD_BYTES ||
-          offset + payloadLength > bytes.byteLength
+          offset + payloadLength > end
         ) {
           throw new Error("Invalid Ghostty semantic event payload");
         }
         const event = decodeTerminalEvent(
           type,
-          bytes.subarray(offset, offset + payloadLength),
+          new Uint8Array(view.buffer, offset, payloadLength),
+          view,
         );
         if (event) events.push(event);
         offset += payloadLength;
@@ -470,6 +832,11 @@ export class TeraxGhosttyTerminal {
     this.assertLive();
     const bar = this.scrollbar();
     return bar.total - bar.length + this.exports.restty_active_cursor_y(this.handle);
+  }
+
+  bufferCursorColumn(): number {
+    this.assertLive();
+    return this.exports.restty_active_cursor_x(this.handle);
   }
 
   semanticMarkerColumn(id: number): number | null {
@@ -544,6 +911,12 @@ export class TeraxGhosttyTerminal {
   modeBits(): number {
     this.assertLive();
     return this.exports.restty_mode_bits(this.handle);
+  }
+
+  /** Active Kitty keyboard protocol flags on the active screen. */
+  kittyKeyboardFlags(): number {
+    this.assertLive();
+    return this.exports.restty_kitty_keyboard_flags(this.handle);
   }
 
   setCursorOptions(
@@ -650,19 +1023,14 @@ export class TeraxGhosttyTerminal {
   searchStatus(): TeraxGhosttySearchStatus {
     this.assertLive();
     const pointer = this.exports.restty_search_status_ptr(this.handle);
-    validateRange(this.memory.buffer, pointer, SEARCH_STATUS_BYTES);
-    const view = new DataView(
-      this.memory.buffer,
-      pointer,
-      SEARCH_STATUS_BYTES,
-    );
+    const view = this.#recordView(pointer, SEARCH_STATUS_BYTES);
     return {
-      active: view.getUint8(0) !== 0,
-      pending: view.getUint8(1) !== 0,
-      complete: view.getUint8(2) !== 0,
-      generation: view.getUint32(4, true),
-      totalMatches: view.getUint32(8, true),
-      selectedIndex: view.getInt32(12, true),
+      active: view.getUint8(pointer) !== 0,
+      pending: view.getUint8(pointer + 1) !== 0,
+      complete: view.getUint8(pointer + 2) !== 0,
+      generation: view.getUint32(pointer + 4, true),
+      totalMatches: view.getUint32(pointer + 8, true),
+      selectedIndex: view.getInt32(pointer + 12, true),
     };
   }
 
@@ -671,19 +1039,10 @@ export class TeraxGhosttyTerminal {
     const count = this.exports.restty_search_viewport_match_count(this.handle);
     if (count === 0) return [];
     const pointer = this.exports.restty_search_viewport_matches_ptr(this.handle);
-    validateRange(
-      this.memory.buffer,
-      pointer,
-      count * SEARCH_VIEWPORT_SPAN_BYTES,
-    );
-    const view = new DataView(
-      this.memory.buffer,
-      pointer,
-      count * SEARCH_VIEWPORT_SPAN_BYTES,
-    );
+    const view = this.#recordView(pointer, count * SEARCH_VIEWPORT_SPAN_BYTES);
     const matches = new Array<TeraxGhosttySearchViewportSpan>(count);
     for (let index = 0; index < count; index += 1) {
-      const offset = index * SEARCH_VIEWPORT_SPAN_BYTES;
+      const offset = pointer + index * SEARCH_VIEWPORT_SPAN_BYTES;
       matches[index] = {
         row: view.getUint16(offset, true),
         startColumn: view.getUint16(offset + 2, true),
@@ -829,7 +1188,7 @@ export class TeraxGhosttyTerminal {
   }
 
   hyperlinkAt(
-    state: TeraxGhosttyRenderState,
+    state: TeraxGhosttyRenderBase,
     cellIndex: number,
   ): string | null {
     const linkId = state.linkIds[validateCellIndex(state, cellIndex)];
@@ -846,15 +1205,62 @@ export class TeraxGhosttyTerminal {
     return textDecoder.decode(state.linkBytes.subarray(offset, offset + length));
   }
 
+  /**
+   * Destroys the terminal. A terminal that owns its instance drops the whole
+   * linear memory without running WASM teardown; one on a shared instance frees
+   * its allocations back to that instance's allocator.
+   */
   dispose(): void {
     if (this.disposed) return;
-    this.disposed = true;
-    if (this.inputPointer) {
-      this.exports.restty_free(this.inputPointer, this.inputCapacity);
-      this.inputPointer = 0;
-      this.inputCapacity = 0;
+    const instance = this.instance;
+    try {
+      if (!this.ownsInstance) {
+        if (this.inputPointer) {
+          this.exports.restty_free(this.inputPointer, this.inputCapacity);
+        }
+        this.exports.restty_destroy(this.handle);
+      }
+    } finally {
+      this.invalidate();
+      instance.forget(this);
+      if (this.ownsInstance) instance.dispose();
     }
-    this.exports.restty_destroy(this.handle);
+  }
+
+  /** @internal Drops every reference into the instance without calling WASM. */
+  invalidate(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.inputPointer = 0;
+    this.inputCapacity = 0;
+    clearRenderViewCache(this.cache);
+    this.#memoryView = null;
+    this.exports = null as never;
+    this.memory = null as never;
+    this.instance = null as never;
+  }
+
+  // A memory growth replaces the buffer and detaches the old view. Check
+  // the requested region even when reusing the view for another record.
+  #recordView(pointer: number, length: number): DataView {
+    const buffer = this.memory.buffer;
+    validateRange(buffer, pointer, length);
+    if (this.#memoryView?.buffer !== buffer) this.#memoryView = new DataView(buffer);
+    return this.#memoryView;
+  }
+
+  #readCursor(): TeraxGhosttyRenderBase["cursor"] {
+    const pointer = this.exports.restty_cursor_info_ptr(this.handle);
+    const view = this.#recordView(pointer, CURSOR_BYTES);
+    return {
+      row: view.getUint16(pointer, true),
+      column: view.getUint16(pointer + 2, true),
+      visible: view.getUint8(pointer + 4) !== 0,
+      style: decodeCursorStyle(view.getUint8(pointer + 5)),
+      blinking: view.getUint8(pointer + 6) !== 0,
+      wideTail: view.getUint8(pointer + 7) !== 0,
+      colorRgba: view.getUint32(pointer + 8, true),
+    };
   }
 
   private readRenderState(): TeraxGhosttyRenderState {
@@ -862,13 +1268,9 @@ export class TeraxGhosttyTerminal {
     const cols = this.exports.restty_cols(this.handle);
     validateDimensions(cols, rows);
     const cellCount = rows * cols;
-    const buffer = this.memory.buffer;
     const graphemeCount = this.exports.restty_grapheme_buffer_len(this.handle);
     const linkCount = this.exports.restty_link_count(this.handle);
     const linkBytesLength = this.exports.restty_link_buffer_len(this.handle);
-    const cursorPointer = this.exports.restty_cursor_info_ptr(this.handle);
-    validateRange(buffer, cursorPointer, CURSOR_BYTES);
-    const cursorView = new DataView(buffer, cursorPointer, CURSOR_BYTES);
 
     return {
       rows,
@@ -946,9 +1348,9 @@ export class TeraxGhosttyTerminal {
         cellCount,
         Uint32Array,
       ),
-      graphemeCodepoints: this.optionalView(
+      graphemeCodepoints: this.#optionalView(
         this.cache.graphemeCodepoints,
-        this.exports.restty_grapheme_buffer_ptr(this.handle),
+        this.exports.restty_grapheme_buffer_ptr,
         graphemeCount,
         Uint32Array,
         emptyUint32,
@@ -978,37 +1380,123 @@ export class TeraxGhosttyTerminal {
         Uint8Array,
       ),
       fullDamage: this.exports.restty_damage_full(this.handle) !== 0,
-      linkOffsets: this.optionalView(
+      linkOffsets: this.#optionalView(
         this.cache.linkOffsets,
-        this.exports.restty_link_offsets_ptr(this.handle),
+        this.exports.restty_link_offsets_ptr,
         linkCount,
         Uint32Array,
         emptyUint32,
       ),
-      linkLengths: this.optionalView(
+      linkLengths: this.#optionalView(
         this.cache.linkLengths,
-        this.exports.restty_link_lengths_ptr(this.handle),
+        this.exports.restty_link_lengths_ptr,
         linkCount,
         Uint32Array,
         emptyUint32,
       ),
-      linkBytes: this.optionalView(
+      linkBytes: this.#optionalView(
         this.cache.linkBytes,
-        this.exports.restty_link_buffer_ptr(this.handle),
+        this.exports.restty_link_buffer_ptr,
         linkBytesLength,
         Uint8Array,
         emptyBytes,
       ),
-      cursor: {
-        row: cursorView.getUint16(0, true),
-        column: cursorView.getUint16(2, true),
-        visible: cursorView.getUint8(4) !== 0,
-        style: decodeCursorStyle(cursorView.getUint8(5)),
-        blinking: cursorView.getUint8(6) !== 0,
-        wideTail: cursorView.getUint8(7) !== 0,
-        colorRgba: cursorView.getUint32(8, true),
-      },
+      cursor: this.#readCursor(),
     };
+  }
+
+  /**
+   * Re-reads the GPU render state of the last update without updating. Use it
+   * to refresh borrowed views after another terminal grew the shared WASM
+   * memory (which detaches every earlier `ArrayBuffer`).
+   */
+  readGpuRenderState(): TeraxGhosttyGpuRenderState {
+    this.assertLive();
+    this.assertFormat("gpu", "readGpuRenderState");
+    const rows = this.exports.restty_rows(this.handle);
+    const cols = this.exports.restty_cols(this.handle);
+    validateDimensions(cols, rows);
+    const cellCount = rows * cols;
+    const linkCount = this.exports.restty_link_count(this.handle);
+    const linkBytesLength = this.exports.restty_link_buffer_len(this.handle);
+    const cellsPtr = this.exports.restty_gpu_cells_ptr(this.handle);
+
+    return {
+      rows,
+      cols,
+      cellCount,
+      epoch: this.exports.restty_gpu_epoch(this.handle),
+      anyDirty: this.exports.restty_gpu_any_dirty(this.handle) !== 0,
+      cellsPtr,
+      cellsBytes: this.view(
+        this.cache.gpuCells,
+        cellsPtr,
+        cellCount * GPU_CELL_BYTES,
+        Uint8Array,
+      ),
+      cellWords: this.view(
+        this.cache.gpuCellWords,
+        cellsPtr,
+        cellCount * GPU_CELL_WORDS,
+        Uint32Array,
+      ),
+      blinkingCells: this.exports.restty_gpu_blinking_cells(this.handle),
+      glyphCount: this.exports.restty_gpu_glyph_count(this.handle),
+      glyphOverflow: this.exports.restty_gpu_glyph_overflow(this.handle),
+      newGlyphs: this.pendingGpuGlyphs(),
+      linkIds: this.view(
+        this.cache.linkIds,
+        this.exports.restty_cell_link_ids_ptr(this.handle),
+        cellCount,
+        Uint32Array,
+      ),
+      rowWrapped: this.view(
+        this.cache.rowWrapped,
+        this.exports.restty_row_wrapped_ptr(this.handle),
+        rows,
+        Uint8Array,
+      ),
+      dirtyRows: this.view(
+        this.cache.dirtyRows,
+        this.exports.restty_row_dirty_ptr(this.handle),
+        rows,
+        Uint8Array,
+      ),
+      fullDamage: this.exports.restty_damage_full(this.handle) !== 0,
+      linkOffsets: this.#optionalView(
+        this.cache.linkOffsets,
+        this.exports.restty_link_offsets_ptr,
+        linkCount,
+        Uint32Array,
+        emptyUint32,
+      ),
+      linkLengths: this.#optionalView(
+        this.cache.linkLengths,
+        this.exports.restty_link_lengths_ptr,
+        linkCount,
+        Uint32Array,
+        emptyUint32,
+      ),
+      linkBytes: this.#optionalView(
+        this.cache.linkBytes,
+        this.exports.restty_link_buffer_ptr,
+        linkBytesLength,
+        Uint8Array,
+        emptyBytes,
+      ),
+      cursor: this.#readCursor(),
+    };
+  }
+
+  private assertFormat(
+    expected: TeraxGhosttyRenderFormat,
+    operation: string,
+  ): void {
+    if (this.format !== expected) {
+      throw new Error(
+        `Adapted Ghostty ${operation} requires the "${expected}" render format (current: "${this.format}")`,
+      );
+    }
   }
 
   private view<T extends TypedArray>(
@@ -1026,16 +1514,17 @@ export class TeraxGhosttyTerminal {
     );
   }
 
-  private optionalView<T extends TypedArray>(
+  // Empty link and grapheme tables need no pointer call into WASM.
+  #optionalView<T extends TypedArray>(
     entry: ViewCacheEntry<T>,
-    pointer: number,
+    getPointer: (handle: number) => number,
     length: number,
     Constructor: TypedArrayConstructor<T>,
     empty: T,
   ): T {
     return length === 0
       ? empty
-      : this.view(entry, pointer, length, Constructor);
+      : this.view(entry, getPointer(this.handle), length, Constructor);
   }
 
   private allocate(length: number): number {
@@ -1069,14 +1558,61 @@ export class TeraxGhosttyTerminal {
   }
 }
 
+/**
+ * A page that drops a large WebAssembly memory may not collect it for a long
+ * time: in WKWebView the memory stayed resident for over ten seconds on an
+ * idle page. Creating even a one-page memory makes WebKit and V8 run a
+ * collection, which frees every dropped instance.
+ */
+function hintGarbageCollection(): void {
+  try {
+    new WebAssembly.Memory({ initial: 1 });
+  } catch {
+    // Best effort: the dropped memory is still freed by the next collection.
+  }
+}
+
+function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
+  if (typeof timer === "object" && timer !== null && "unref" in timer) {
+    (timer as { unref(): void }).unref();
+  }
+}
+
+function defaultInstantiate(
+  module: WebAssembly.Module,
+  imports: WebAssembly.Imports,
+): WebAssembly.Instance {
+  return new WebAssembly.Instance(module, imports);
+}
+
+async function compileBytes(bytes: ArrayBuffer): Promise<WebAssembly.Module> {
+  if (bytes.byteLength === 0) {
+    throw new Error("Adapted Ghostty WASM is empty");
+  }
+  return WebAssembly.compile(bytes);
+}
+
+/**
+ * Growing by zero pages detaches the current `ArrayBuffer`, so a view retained
+ * past disposal reads as empty instead of exposing a dead terminal's cells, and
+ * JavaScriptCore no longer lets it pin the memory.
+ */
+function detachMemoryViews(memory: WebAssembly.Memory): void {
+  try {
+    memory.grow(0);
+  } catch {
+    // Best effort: the memory is unreachable once the instance is dropped.
+  }
+}
+
 function createImports(
-  memoryRef: { current: WebAssembly.Memory | null },
+  holder: MemoryHolder,
   options: TeraxGhosttyLoadOptions,
 ): WebAssembly.Imports {
   return {
     env: {
       log: (pointer: number, length: number) => {
-        const memory = memoryRef.current;
+        const memory = holder.current;
         if (!memory || pointer <= 0 || length <= 0) return;
         validateRange(memory.buffer, pointer, length);
         options.log?.(
@@ -1085,6 +1621,15 @@ function createImports(
       },
     },
   };
+}
+
+function clearRenderViewCache(cache: RenderViewCache): void {
+  for (const entry of Object.values(cache) as ViewCacheEntry<TypedArray>[]) {
+    entry.buffer = null;
+    entry.view = null;
+    entry.pointer = 0;
+    entry.length = 0;
+  }
 }
 
 function createRenderViewCache(): RenderViewCache {
@@ -1109,6 +1654,10 @@ function createRenderViewCache(): RenderViewCache {
     linkOffsets: createViewCacheEntry(),
     linkLengths: createViewCacheEntry(),
     linkBytes: createViewCacheEntry(),
+    gpuCells: createViewCacheEntry(),
+    gpuCellWords: createViewCacheEntry(),
+    gpuNewGlyphs: createViewCacheEntry(),
+    gpuAllGlyphs: createViewCacheEntry(),
   };
 }
 
@@ -1176,13 +1725,14 @@ function checkResult(code: number, operation: string): void {
 }
 
 function decodeCursorStyle(value: number): "block" | "underline" | "bar" {
-  if (value === 1) return "underline";
-  if (value === 2) return "bar";
+  // Render-state ABI (cursorStyleToAbi), distinct from setCursorOptions input.
+  if (value === 1) return "bar";
+  if (value === 2) return "underline";
   return "block";
 }
 
 function validateCellIndex(
-  state: TeraxGhosttyRenderState,
+  state: TeraxGhosttyRenderBase,
   cellIndex: number,
 ): number {
   if (
@@ -1195,10 +1745,44 @@ function validateCellIndex(
   return cellIndex;
 }
 
+function decodeLines(
+  words: Uint32Array,
+  cols: number,
+  into: TeraxGhosttyLine[],
+): void {
+  let index = 0;
+  while (index < words.length) {
+    const wrapped = words[index++] !== 0;
+    const cells = new Array<string>(cols);
+    for (let column = 0; column < cols; column += 1) {
+      if (index >= words.length) {
+        throw new RangeError("Truncated Ghostty line cell data");
+      }
+      const count = words[index++];
+      if (index + count > words.length) {
+        throw new RangeError("Invalid Ghostty line cell data");
+      }
+      if (count === 0) {
+        cells[column] = "";
+      } else if (count === 1) {
+        cells[column] = String.fromCodePoint(words[index]);
+      } else {
+        cells[column] = String.fromCodePoint(
+          ...words.subarray(index, index + count),
+        );
+      }
+      index += count;
+    }
+    into.push({ cells, wrapped });
+  }
+}
+
 function decodeTerminalEvent(
   type: number,
   payload: Uint8Array,
+  view: DataView,
 ): GhosttyTerminalEvent | null {
+  const offset = payload.byteOffset;
   switch (type) {
     case 1:
       return { type: "bell" };
@@ -1215,11 +1799,7 @@ function decodeTerminalEvent(
       };
     case 5: {
       if (payload.byteLength < 4) return null;
-      const titleLength = new DataView(
-        payload.buffer,
-        payload.byteOffset,
-        payload.byteLength,
-      ).getUint32(0, true);
+      const titleLength = view.getUint32(offset, true);
       if (titleLength > payload.byteLength - 4) return null;
       return {
         type: "notification",
@@ -1227,8 +1807,11 @@ function decodeTerminalEvent(
         body: textDecoder.decode(payload.subarray(4 + titleLength)),
       };
     }
-    case 6:
-      return { type: "prompt-start" };
+    case 6: {
+      if (payload.byteLength < 4) return { type: "prompt-start" };
+      const marker = view.getUint32(offset, true);
+      return marker ? { type: "prompt-start", marker } : { type: "prompt-start" };
+    }
     case 7:
       return { type: "prompt-continuation" };
     case 8:
@@ -1237,21 +1820,22 @@ function decodeTerminalEvent(
         : { type: "prompt-end" };
     case 9: {
       if (payload.byteLength < 4) return null;
-      const marker = new DataView(payload.buffer, payload.byteOffset, payload.byteLength).getUint32(0, true);
+      const marker = view.getUint32(offset, true);
       return marker ? { type: "end-of-input", marker, command: textDecoder.decode(payload.subarray(4)) } : { type: "end-of-input" };
     }
     case 10: {
       if (payload.byteLength < 9) return null;
-      const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-      const marker = view.getUint32(0, true);
+      const marker = view.getUint32(offset, true);
       return {
         type: "end-of-command",
-        exitCode: payload[4] ? view.getInt32(5, true) : null,
+        exitCode: payload[4] ? view.getInt32(offset + 5, true) : null,
         ...(marker ? { marker } : {}),
       };
     }
     case 11:
       return { type: "screen-cleared" };
+    case 12:
+      return { type: "synchronized-output-reset" };
     default:
       return null;
   }

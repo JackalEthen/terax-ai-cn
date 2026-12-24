@@ -1,21 +1,25 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
+#[cfg(test)]
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime};
+use terax_control_protocol::channel::Channel;
 
 use serde_json::{json, Value};
 use tauri::{Emitter, Manager};
 use terax_control_protocol::{
     ControlDescriptor, ControlRequest, ControlResponse, FrontendRequest, FrontendResponse,
-    OpenParams, MAX_MESSAGE_BYTES, METHODS, METHOD_CAPABILITIES, METHOD_IDENTIFY, METHOD_OPEN,
-    METHOD_PING, PROTOCOL_VERSION, SERVER_RESPONSE_ID,
+    OpenParams, MAX_MESSAGE_BYTES, METHODS, METHOD_CAPABILITIES, METHOD_HOOK, METHOD_IDENTIFY,
+    METHOD_OPEN, METHOD_PING, PROTOCOL_VERSION, SERVER_RESPONSE_ID,
 };
 
+use crate::modules::agent_events::{self, AgentHost, HookState, TauriAgentHost};
 use crate::modules::{fs, workspace};
 
 const CONTROL_EVENT: &str = "terax:control-request";
@@ -29,6 +33,8 @@ const STALE_LAUNCHER_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 #[derive(Clone)]
 struct RuntimeInfo {
+    mcp_token: String,
+    instance: Option<PathBuf>,
     address: String,
     token: String,
     descriptor_path: PathBuf,
@@ -36,12 +42,35 @@ struct RuntimeInfo {
     launcher_dir: Option<PathBuf>,
 }
 
+impl RuntimeInfo {
+    /// The CLI at the path that every start of this build shares. An agent
+    /// that outlives this Terax still finds it there, and through it the next.
+    fn lasting_cli(&self) -> Option<PathBuf> {
+        let path = self.instance.as_ref()?.with_file_name("terax");
+        is_cli_candidate(&path).then_some(path)
+    }
+}
+
+const RECENT_HOOK_IDS: usize = 4096;
+
+struct PaneCredential {
+    token: String,
+    pty_id: u32,
+    seen: HashSet<String>,
+    order: VecDeque<String>,
+}
+
 struct ControlCore {
     runtime: OnceLock<RuntimeInfo>,
+    launch: OnceLock<(PathBuf, String)>,
     frontend_ready: AtomicBool,
     shutting_down: AtomicBool,
     active_connections: AtomicUsize,
     pending: Mutex<HashMap<String, SyncSender<FrontendResponse>>>,
+    hooks: HookState,
+    panes: Mutex<HashMap<u32, Vec<PaneCredential>>>,
+    starting: Mutex<HashSet<String>>,
+    started: Condvar,
 }
 
 #[derive(Clone)]
@@ -51,10 +80,15 @@ impl Default for ControlState {
     fn default() -> Self {
         Self(Arc::new(ControlCore {
             runtime: OnceLock::new(),
+            launch: OnceLock::new(),
             frontend_ready: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             active_connections: AtomicUsize::new(0),
             pending: Mutex::new(HashMap::new()),
+            hooks: HookState::default(),
+            panes: Mutex::new(HashMap::new()),
+            starting: Mutex::new(HashSet::new()),
+            started: Condvar::new(),
         }))
     }
 }
@@ -68,7 +102,33 @@ pub struct ShellControlEnv {
     pub cli_bin_dir: Option<PathBuf>,
 }
 
+pub struct PendingShell {
+    state: ControlState,
+    token: String,
+}
+
+impl Drop for PendingShell {
+    fn drop(&mut self) {
+        self.state
+            .0
+            .starting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.token);
+        self.state.0.started.notify_all();
+    }
+}
+
 impl ControlState {
+    #[cfg(unix)]
+    pub(super) fn worker_endpoint(&self) -> Option<(String, PathBuf)> {
+        let r = self.0.runtime.get()?;
+        Some((
+            r.address.clone(),
+            r.lasting_cli().or_else(|| r.cli_path.clone())?,
+        ))
+    }
+
     pub fn shell_env(&self, pane_id: u32) -> Option<ShellControlEnv> {
         if self.0.shutting_down.load(Ordering::Acquire) {
             return None;
@@ -79,18 +139,102 @@ impl ControlState {
         }
         Some(ShellControlEnv {
             address: runtime.address.clone(),
-            token: runtime.token.clone(),
+            token: generate_token().ok()?,
             pane_id,
-            cli_path: runtime.cli_path.as_ref().map(fs::to_canon),
+            cli_path: runtime
+                .lasting_cli()
+                .or_else(|| {
+                    let dir = runtime.launcher_dir.as_ref().filter(|_| cfg!(unix))?;
+                    Some(dir.join("terax"))
+                })
+                .or_else(|| runtime.cli_path.clone())
+                .map(fs::to_canon),
             cli_bin_dir: runtime.launcher_dir.clone(),
         })
     }
 
+    pub fn pending_shell(&self, env: &ShellControlEnv) -> PendingShell {
+        self.0
+            .starting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(env.token.clone());
+        PendingShell {
+            state: self.clone(),
+            token: env.token.clone(),
+        }
+    }
+
+    pub fn activate_shell(&self, env: &ShellControlEnv, pty_id: u32, host: &dyn AgentHost) {
+        let mut panes = self.0.panes.lock().unwrap_or_else(|e| e.into_inner());
+        if self.0.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        // Pending spawns have no registered credential yet. Prune closed and
+        // superseded generations when another terminal becomes live.
+        panes.retain(|pane, credentials| {
+            credentials.retain(|credential| host.pane(*pane, Some(credential.pty_id)).is_some());
+            !credentials.is_empty()
+        });
+        if host.pane(env.pane_id, Some(pty_id)).is_some() {
+            let credentials = panes.entry(env.pane_id).or_default();
+            credentials.retain(|credential| credential.pty_id != pty_id);
+            credentials.push(PaneCredential {
+                token: env.token.clone(),
+                pty_id,
+                seen: HashSet::new(),
+                order: VecDeque::new(),
+            });
+        }
+    }
+
+    pub fn hooks(&self) -> &HookState {
+        &self.0.hooks
+    }
+
+    fn launch_reply(&self, request: &ControlRequest) -> Option<&[u8]> {
+        let (_, ticket) = self.0.launch.get()?;
+        let (client, server) = ticket.as_bytes().split_at(32);
+        (request.protocol == PROTOCOL_VERSION
+            && valid_request_id(&request.id)
+            && !self.0.shutting_down.load(Ordering::Acquire)
+            && constant_time_eq(request.token.as_bytes(), client))
+        .then_some(server)
+    }
+
     pub fn shutdown(&self) {
         self.0.shutting_down.store(true, Ordering::Release);
+        if let Some((path, token)) = self.0.launch.get() {
+            remove_own_descriptor(path, token);
+        }
         self.0.frontend_ready.store(false, Ordering::Release);
+        self.0.hooks.broker.reset_all();
+        self.0
+            .panes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.0
+            .starting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.0.started.notify_all();
         if let Some(runtime) = self.0.runtime.get() {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if let Ok(address) = runtime.address.parse::<std::net::SocketAddr>() {
+                let path = terax_control_protocol::channel::unix::path(address.port());
+                // Wake accept; shutdown is checked before interpreting any data.
+                let _ = terax_control_protocol::channel::unix::connect(
+                    &path,
+                    Duration::from_millis(100),
+                );
+            }
+
             remove_own_descriptor(&runtime.descriptor_path, &runtime.token);
+            if let Some(path) = &runtime.instance {
+                remove_own_descriptor(path, &runtime.mcp_token);
+            }
             if let Some(dir) = &runtime.launcher_dir {
                 remove_launcher_dir(dir);
             }
@@ -112,7 +256,20 @@ pub fn start(app: tauri::AppHandle, state: ControlState) -> Result<(), String> {
         .local_addr()
         .map_err(|error| format!("read local control address: {error}"))?
         .to_string();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let local = if terax_control_protocol::channel::unix::supported() {
+        Some(
+            terax_control_protocol::channel::unix::Listener::bind(
+                listener.local_addr().map_err(|e| e.to_string())?.port(),
+            )
+            .map_err(|e| e.to_string())?,
+        )
+    } else {
+        log::warn!("OS peer lifetime verification unavailable; control uses legacy TCP rights");
+        None
+    };
     let token = generate_token()?;
+    let mcp_token = generate_token()?;
     let descriptor_path = descriptor_path()?;
     sweep_stale_launcher_dirs(&descriptor_path);
     let cli_path = find_bundled_cli();
@@ -140,7 +297,46 @@ pub fn start(app: tauri::AppHandle, state: ControlState) -> Result<(), String> {
         return Err(error);
     }
 
+    if let Some(dir) = &launcher_dir {
+        let mut endpoint = descriptor.clone();
+        endpoint.token = mcp_token.clone();
+        if let Err(e) = write_descriptor(&dir.join("mcp.json"), &endpoint) {
+            remove_own_descriptor(&descriptor_path, &token);
+            remove_launcher_dir(dir);
+            return Err(e);
+        }
+    }
+    let instance = if cfg!(unix) {
+        let mut endpoint = descriptor.clone();
+        endpoint.token = mcp_token.clone();
+        let publish = || -> Result<PathBuf, String> {
+            let dir = bridge_dir(&app)?;
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|e| e.to_string())?;
+            }
+            sweep_stale_endpoints(&dir);
+            // Before any setup too: a session may start now, get its hooks
+            // later and still be there after this Terax has closed.
+            if let Err(e) = install_bridge(&dir) {
+                log::warn!("Could not place the Terax CLI: {e}");
+            }
+            let path = dir.join(format!("{}.json", std::process::id()));
+            write_descriptor(&path, &endpoint)?;
+            Ok(path)
+        };
+        publish()
+            .map_err(|e| log::warn!("Agent setup unavailable: {e}"))
+            .ok()
+    } else {
+        None
+    };
     if let Err(runtime) = state.0.runtime.set(RuntimeInfo {
+        instance,
+        mcp_token,
         address,
         token,
         descriptor_path,
@@ -158,7 +354,66 @@ pub fn start(app: tauri::AppHandle, state: ControlState) -> Result<(), String> {
         log::warn!("bundled terax-cli executable not found; shell alias disabled");
     }
 
+    #[cfg(unix)]
+    if let Ok(dir) = app.path().app_data_dir() {
+        let workers = dir.join("claude-workers");
+        if workers.is_dir() {
+            if let Err(e) =
+                super::orchestration::claude::publish_endpoint(&workers, &descriptor.address)
+            {
+                log::warn!("Could not refresh Claude worker endpoint: {e}");
+            }
+        }
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(local) = local {
+        let app = app.clone();
+        let listener_state = state.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("terax-local-control".into())
+            .stack_size(LISTENER_STACK_BYTES)
+            .spawn(move || {
+                let state = listener_state;
+                for incoming in local.incoming() {
+                    if state.0.shutting_down.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(stream) = incoming else { continue };
+                    let Ok(stream) = terax_control_protocol::channel::unix::Socket::accept(stream)
+                    else {
+                        continue;
+                    };
+                    if state.0.active_connections.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS
+                    {
+                        state.release_connection();
+                        continue;
+                    }
+                    let app = app.clone();
+                    let request_state = state.clone();
+                    if thread::Builder::new()
+                        .name("terax-local-request".into())
+                        .stack_size(REQUEST_STACK_BYTES)
+                        .spawn(move || {
+                            let _guard = ConnectionGuard(request_state.clone());
+                            handle_connection(stream, &app, &request_state);
+                        })
+                        .is_err()
+                    {
+                        state.release_connection();
+                    }
+                }
+            })
+        {
+            state.shutdown();
+            return Err(format!("spawn local control listener: {error}"));
+        }
+    }
     let listener_state = state.clone();
+    let launch_path = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join(crate::instance::ENDPOINT);
     if let Err(error) = thread::Builder::new()
         .name("terax-control-listener".into())
         .stack_size(LISTENER_STACK_BYTES)
@@ -167,6 +422,18 @@ pub fn start(app: tauri::AppHandle, state: ControlState) -> Result<(), String> {
         state.shutdown();
         return Err(format!("spawn control listener: {error}"));
     }
+    if !crate::instance::owns_folder() {
+        return Ok(());
+    }
+    // The global CLI descriptor can belong to a different profile. Neither
+    // CLI nor pane credentials grant the right to open a new workspace.
+    let mut launch = descriptor;
+    launch.token = generate_token()?;
+    let _ = state
+        .0
+        .launch
+        .set((launch_path.clone(), launch.token.clone()));
+    write_descriptor(&launch_path, &launch)?;
     Ok(())
 }
 
@@ -221,22 +488,223 @@ impl Drop for ConnectionGuard {
     }
 }
 
-fn handle_connection(mut stream: TcpStream, app: &tauri::AppHandle, state: &ControlState) {
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+fn handle_connection(mut stream: impl Channel, app: &tauri::AppHandle, state: &ControlState) {
+    #[cfg(unix)]
+    let mut receipt = None;
+    let _written = serve_connection(
+        &mut stream,
+        state,
+        &TauriAgentHost(app),
+        |request, _stream| {
+            if request.method == crate::instance::METHOD {
+                if let Some(target) = state
+                    .launch_reply(&request)
+                    .filter(|_| _stream.verify(&request).is_ok())
+                    .and_then(|reply| crate::instance::receive(_stream, reply).ok())
+                    .filter(|_| !state.0.shutting_down.load(Ordering::Acquire))
+                {
+                    if crate::instance::activate(app, target) {
+                        return ControlResponse::success(request.id, Value::Null);
+                    }
+                }
+                return ControlResponse::failure(request.id, "unavailable", "Launch unavailable");
+            }
+            #[cfg(unix)]
+            if request.method == "agent_mcp"
+                && request.protocol == PROTOCOL_VERSION
+                && valid_request_id(&request.id)
+            {
+                let from_daemon = request.params["meta"]["threadId"].is_string();
+                if request.params["tool"] == "models"
+                    || (from_daemon || request.params["background"] == true)
+                        && request.params["worker"].is_null()
+                {
+                    if state.0.shutting_down.load(Ordering::Acquire)
+                        || !state.0.runtime.get().is_some_and(|rt| {
+                            constant_time_eq(rt.mcp_token.as_bytes(), request.token.as_bytes())
+                        })
+                    {
+                        return ControlResponse::failure(
+                            request.id,
+                            "caller_unknown",
+                            "Unverified MCP launcher",
+                        );
+                    }
+                    if _stream.verify(&request).is_err() {
+                        return ControlResponse::failure(
+                            request.id,
+                            "caller_unknown",
+                            "Unverified control ancestry",
+                        );
+                    }
+                    if request.params["tool"] == "models" {
+                        return super::orchestration::door::models(app, request.id);
+                    }
+                }
+                let pty = if !from_daemon
+                    && request.params["background"] != true
+                    && request.caller.pane_id.is_some()
+                {
+                    match authenticate(&request, state, &TauriAgentHost(app)) {
+                        Ok(Some(id)) => Some(id),
+                        _ => {
+                            return ControlResponse::failure(
+                                request.id,
+                                "caller_unknown",
+                                "Unverified pane",
+                            )
+                        }
+                    }
+                } else {
+                    None
+                };
+                if request.params["tool"] == "locate"
+                    && from_daemon
+                    && request.params["worker"].is_null()
+                {
+                    return super::orchestration::door::locate(app, request);
+                }
+                if request.params["tool"] == "pane_models" && pty.is_some() {
+                    if _stream.verify(&request).is_err() {
+                        return ControlResponse::failure(
+                            request.id,
+                            "caller_unknown",
+                            "Unverified control ancestry",
+                        );
+                    }
+                    return super::orchestration::door::models(app, request.id);
+                }
+                return super::orchestration::door::serve(app, request, pty, _stream, &mut receipt);
+            }
+            #[cfg(unix)]
+            if request.method == "worker_hook"
+                && request.protocol == PROTOCOL_VERSION
+                && valid_request_id(&request.id)
+            {
+                return super::orchestration::claude::hook(app, request, _stream);
+            }
+            route_request(request, app, state, _stream)
+        },
+    );
+    #[cfg(unix)]
+    if let Some(receipt) = receipt {
+        let delivered = _written && receipt.needs_confirmation() && output_confirmed(&mut stream);
+        match receipt.finish(app, delivered) {
+            Ok(()) if delivered => {
+                let _ = stream.write_all(b"1");
+            }
+            Err(e) => log::warn!("Could not settle MCP delivery ({:?})", e.code),
+            _ => {}
+        }
+    }
+}
 
-    let request = match read_request(&mut BufReader::new(&mut stream)) {
+// Only this request's verified bridge can confirm its own flushed stdout.
+// A legacy bridge closes here, leaving the result available for another read.
+#[cfg(unix)]
+fn output_confirmed(stream: &mut dyn Channel) -> bool {
+    let mut byte = [0];
+    stream.read_timeout(Some(Duration::from_secs(2))).is_ok()
+        && stream.read_exact(&mut byte).is_ok()
+        && byte == *b"1"
+}
+
+/// Reads one request and answers it. Hooks are served here, off the UI path,
+/// because they may hold the connection while a decision is pending.
+fn serve_connection(
+    stream: &mut dyn Channel,
+    state: &ControlState,
+    host: &dyn AgentHost,
+    route: impl FnOnce(ControlRequest, &mut dyn Channel) -> ControlResponse,
+) -> bool {
+    let _ = stream.read_timeout(Some(IO_TIMEOUT));
+    let _ = stream.write_timeout(Some(IO_TIMEOUT));
+
+    let request = match read_request(&mut BufReader::new(&mut *stream)) {
         Ok(request) => request,
         Err(error) => {
             let _ = write_response(
-                &mut stream,
+                stream,
                 &ControlResponse::failure(error.response_id, error.code, error.message),
             );
-            return;
+            return false;
         }
     };
-    let response = route_request(request, app, state);
-    let _ = write_response(&mut stream, &response);
+    if stream.peer_identity(&request).is_err() {
+        let _ = write_response(
+            stream,
+            &ControlResponse::failure(request.id, "caller_unknown", "Unverified control peer"),
+        );
+        return false;
+    }
+    let response = if request.method == METHOD_HOOK && request.caller.pane_id.is_none() {
+        outlived_hook(&request, state, host, stream)
+    } else if request.method == METHOD_HOOK {
+        match authenticate(&request, state, host) {
+            Ok(Some(pty_id)) if stream.verify(&request).is_ok() => {
+                match host.background_hook(&request, stream) {
+                    None => {
+                        agent_events::handle_bound(stream, &request, state.hooks(), host, pty_id)
+                    }
+                    Some(answer) => background_answer(answer, &request, state, host, stream),
+                }
+            }
+            Ok(Some(_)) => ControlResponse::failure(
+                request.id,
+                "caller_unknown",
+                "Control peer ended or changed",
+            ),
+            Ok(None) => unreachable!("hook authentication requires a pane credential"),
+            Err(response) => response,
+        }
+    } else {
+        route(request, stream)
+    };
+    write_response(stream, &response).is_ok()
+}
+
+/// A background session is not in the pane it was started from, but it may be
+/// attached to one.
+fn background_answer(
+    answer: ControlResponse,
+    request: &ControlRequest,
+    state: &ControlState,
+    host: &dyn AgentHost,
+    stream: &dyn Channel,
+) -> ControlResponse {
+    match host.attached(request, stream).filter(|_| answer.ok) {
+        Some(pane) => agent_events::handle_attached(stream, request, state.hooks(), host, pane),
+        None => answer,
+    }
+}
+
+/// A hook of a session that went on after its Terax, or its pane, had closed.
+/// The bridge token says that the same person runs this build. It names no
+/// pane, so what the hook may do rests on the verified process alone.
+fn outlived_hook(
+    request: &ControlRequest,
+    state: &ControlState,
+    host: &dyn AgentHost,
+    stream: &dyn Channel,
+) -> ControlResponse {
+    let known =
+        valid_request_id(&request.id)
+            && request.protocol == PROTOCOL_VERSION
+            && !state.0.shutting_down.load(Ordering::Acquire)
+            && state.0.runtime.get().is_some_and(|rt| {
+                constant_time_eq(rt.mcp_token.as_bytes(), request.token.as_bytes())
+            });
+    if !known || stream.verify(request).is_err() {
+        return ControlResponse::failure(
+            request.id.clone(),
+            "unauthorized",
+            "invalid or expired control credential",
+        );
+    }
+    let answer = host
+        .background_hook(request, stream)
+        .unwrap_or_else(|| agent_events::handle_unplaced(request, state.hooks(), host));
+    background_answer(answer, request, state, host, stream)
 }
 
 struct ReadRequestError {
@@ -288,37 +756,123 @@ fn read_request(reader: &mut impl BufRead) -> Result<ControlRequest, ReadRequest
     })
 }
 
-fn route_request(
-    mut request: ControlRequest,
-    app: &tauri::AppHandle,
+fn authenticate(
+    request: &ControlRequest,
     state: &ControlState,
-) -> ControlResponse {
+    host: &dyn AgentHost,
+) -> Result<Option<u32>, ControlResponse> {
     if !valid_request_id(&request.id) {
-        return ControlResponse::failure(
+        return Err(ControlResponse::failure(
             SERVER_RESPONSE_ID,
             "invalid_request",
             "request id must be 1-128 safe ASCII characters",
-        );
+        ));
     }
     if request.protocol != PROTOCOL_VERSION {
-        return ControlResponse::failure(
-            request.id,
+        return Err(ControlResponse::failure(
+            request.id.clone(),
             "unsupported_protocol",
             format!(
                 "protocol {} is unsupported; expected {PROTOCOL_VERSION}",
                 request.protocol
             ),
-        );
+        ));
     }
     let Some(runtime) = state.0.runtime.get() else {
-        return ControlResponse::failure(
-            request.id,
+        return Err(ControlResponse::failure(
+            request.id.clone(),
             "server_unavailable",
             "control server is not initialized",
-        );
+        ));
     };
-    if !constant_time_eq(request.token.as_bytes(), runtime.token.as_bytes()) {
-        return ControlResponse::failure(request.id, "unauthorized", "invalid control token");
+    let unauthorized = || {
+        ControlResponse::failure(
+            request.id.clone(),
+            "unauthorized",
+            "invalid or expired control credential",
+        )
+    };
+    if state.0.shutting_down.load(Ordering::Acquire) {
+        return Err(unauthorized());
+    }
+    if constant_time_eq(request.token.as_bytes(), runtime.token.as_bytes()) {
+        return if request.method == METHOD_HOOK {
+            Err(unauthorized())
+        } else {
+            Ok(None)
+        };
+    }
+    // Shell startup files may call the CLI before spawn returns. Wait for
+    // publication (or failed-spawn cleanup), without admitting a pending token.
+    let starting = state.0.starting.lock().unwrap_or_else(|e| e.into_inner());
+    let (starting, timeout) = state
+        .0
+        .started
+        .wait_timeout_while(starting, FRONTEND_TIMEOUT, |tokens| {
+            tokens.contains(&request.token)
+        })
+        .unwrap_or_else(|e| e.into_inner());
+    if timeout.timed_out() && starting.contains(&request.token) {
+        return Err(ControlResponse::failure(
+            request.id.clone(),
+            "server_unavailable",
+            "terminal is still starting",
+        ));
+    }
+    drop(starting);
+    if state.0.shutting_down.load(Ordering::Acquire) {
+        return Err(unauthorized());
+    }
+    let pane = request.caller.pane_id.ok_or_else(unauthorized)?;
+    let mut panes = state.0.panes.lock().unwrap_or_else(|e| e.into_inner());
+    if request.method != "agent_mcp" && !METHODS.contains(&request.method.as_str()) {
+        return Err(unauthorized());
+    }
+    let credentials = panes.get_mut(&pane).ok_or_else(unauthorized)?;
+    let index = credentials
+        .iter()
+        .position(|credential| {
+            constant_time_eq(request.token.as_bytes(), credential.token.as_bytes())
+        })
+        .ok_or_else(unauthorized)?;
+    let credential = &mut credentials[index];
+    if host.pane(pane, Some(credential.pty_id)).is_none() {
+        credentials.swap_remove(index);
+        return Err(unauthorized());
+    }
+    if matches!(request.method.as_str(), METHOD_HOOK | "agent_mcp") {
+        if !credential.seen.insert(request.id.clone()) {
+            return Err(ControlResponse::failure(
+                request.id.clone(),
+                "duplicate_request",
+                "hook request was already handled",
+            ));
+        }
+        credential.order.push_back(request.id.clone());
+        if credential.order.len() > RECENT_HOOK_IDS {
+            if let Some(oldest) = credential.order.pop_front() {
+                credential.seen.remove(&oldest);
+            }
+        }
+    }
+    Ok(Some(credential.pty_id))
+}
+
+fn route_request(
+    mut request: ControlRequest,
+    app: &tauri::AppHandle,
+    state: &ControlState,
+    stream: &dyn Channel,
+) -> ControlResponse {
+    if let Err(response) = authenticate(&request, state, &TauriAgentHost(app)) {
+        return response;
+    }
+    if stream.verify(&request).is_err() {
+        return ControlResponse::failure(
+            request.id,
+            "caller_unknown",
+            "Unverified control ancestry",
+        );
     }
 
     match request.method.as_str() {
@@ -444,6 +998,12 @@ fn forward_to_frontend(
         );
     }
 
+    let context =
+        match crate::modules::workspace_state::control_context(app, request.caller.pane_id) {
+            Ok(context) => context,
+            Err(error) => return ControlResponse::failure(request.id, "frontend_not_ready", error),
+        };
+
     let id = request.id.clone();
     let (sender, receiver) = mpsc::sync_channel(1);
     {
@@ -461,11 +1021,21 @@ fn forward_to_frontend(
         pending.insert(id.clone(), sender);
     }
 
-    let frontend_request = FrontendRequest {
-        id: id.clone(),
-        method: request.method,
-        params: request.params,
-        caller: request.caller,
+    #[derive(Clone, serde::Serialize)]
+    struct UiRequest {
+        #[serde(flatten)]
+        request: FrontendRequest,
+        context: crate::modules::workspace_state::ControlContext,
+    }
+
+    let frontend_request = UiRequest {
+        request: FrontendRequest {
+            id: id.clone(),
+            method: request.method,
+            params: request.params,
+            caller: request.caller,
+        },
+        context,
     };
     if let Err(error) = app.emit_to("main", CONTROL_EVENT, frontend_request) {
         state
@@ -512,11 +1082,13 @@ fn forward_to_frontend(
 }
 
 #[tauri::command]
+#[specta::specta]
 pub fn control_frontend_ready(state: tauri::State<'_, ControlState>, ready: bool) {
     state.0.frontend_ready.store(ready, Ordering::Release);
 }
 
 #[tauri::command]
+#[specta::specta]
 pub fn control_respond(
     state: tauri::State<'_, ControlState>,
     request_id: String,
@@ -531,7 +1103,7 @@ pub fn control_respond(
     sender.is_some_and(|sender| sender.send(response).is_ok())
 }
 
-fn write_response(stream: &mut TcpStream, response: &ControlResponse) -> std::io::Result<()> {
+fn write_response(stream: &mut dyn Channel, response: &ControlResponse) -> std::io::Result<()> {
     let mut bytes = serde_json::to_vec(response).map_err(std::io::Error::other)?;
     bytes.push(b'\n');
     stream.write_all(&bytes)
@@ -545,7 +1117,7 @@ fn valid_request_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:".contains(&byte))
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }
@@ -555,7 +1127,7 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
         == 0
 }
 
-fn generate_token() -> Result<String, String> {
+pub(crate) fn generate_token() -> Result<String, String> {
     let mut bytes = [0_u8; 32];
     getrandom::fill(&mut bytes).map_err(|error| format!("generate control token: {error}"))?;
     let mut token = String::with_capacity(bytes.len() * 2);
@@ -564,6 +1136,81 @@ fn generate_token() -> Result<String, String> {
         let _ = write!(token, "{byte:02x}");
     }
     Ok(token)
+}
+
+pub(super) fn bridge_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let id = &app.config().identifier;
+    let build = if cfg!(debug_assertions) {
+        format!("{}-dev", id.trim_end_matches(".dev"))
+    } else {
+        id.clone()
+    };
+    Ok(dirs::data_local_dir()
+        .ok_or("Cannot find local data directory")?
+        .join("Terax/bridges")
+        .join(build))
+}
+
+/// Keep the installed command outside the bundle. Atomic replacement leaves
+/// existing stdio servers alive while new threads get the updated binary.
+pub(super) fn install_bridge(dir: &Path) -> Result<(), String> {
+    let source = find_bundled_cli().ok_or("Bundled Terax CLI is missing")?;
+    install_bridge_from(dir, &source)
+}
+
+fn install_bridge_from(dir: &Path, source: &Path) -> Result<(), String> {
+    let target = dir.join("terax");
+    if dir.is_symlink() || target.is_symlink() {
+        return Err("The Terax launcher location is linked; it was not replaced.".into());
+    }
+    if same_program(&target, source) {
+        return Ok(());
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    std::io::copy(
+        &mut std::fs::File::open(source).map_err(|e| e.to_string())?,
+        &mut tmp,
+    )
+    .map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    }
+    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+    tmp.persist(target).map_err(|e| e.error.to_string())?;
+    Ok(())
+}
+
+/// Most starts find what the last one left, and a synced copy is not free.
+fn same_program(target: &Path, source: &Path) -> bool {
+    #[cfg(unix)]
+    let runs = std::fs::metadata(target).is_ok_and(|m| {
+        use std::os::unix::fs::PermissionsExt;
+        m.is_file() && m.permissions().mode() & 0o777 == 0o700
+    });
+    #[cfg(not(unix))]
+    let runs = target.is_file();
+    runs && std::fs::read(target)
+        .ok()
+        .zip(std::fs::read(source).ok())
+        .is_some_and(|(old, new)| old == new)
+}
+
+/// A Terax that did not close properly leaves its address behind.
+fn sweep_stale_endpoints(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let pid = name
+            .to_str()
+            .and_then(|n| n.strip_suffix(".json"))
+            .and_then(|n| n.parse::<u32>().ok());
+        if pid.is_some_and(|pid| !process_is_alive(pid)) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn descriptor_path() -> Result<PathBuf, String> {
@@ -744,20 +1391,17 @@ fn prepare_cli_launcher(descriptor: &Path, cli_path: &Path) -> Result<PathBuf, S
             .map_err(|error| format!("replace stale CLI launcher: {error}"))?;
     }
     if std::fs::hard_link(cli_path, &launcher).is_err() {
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(cli_path, &launcher)
-            .map_err(|error| format!("link CLI launcher: {error}"))?;
-        #[cfg(windows)]
-        {
-            std::fs::copy(cli_path, &launcher)
-                .map_err(|error| format!("copy CLI launcher: {error}"))?;
-        }
+        // current_exe follows symlinks. Keep the executable beside this
+        // instance's private descriptor even when the bundle is on another volume.
+        std::fs::copy(cli_path, &launcher)
+            .map_err(|error| format!("copy CLI launcher: {error}"))?;
     }
     Ok(bin_dir)
 }
 
 fn remove_launcher_dir(bin_dir: &Path) {
     let launcher = bin_dir.join(if cfg!(windows) { "terax.exe" } else { "terax" });
+    let _ = std::fs::remove_file(bin_dir.join("mcp.json"));
     let _ = std::fs::remove_file(launcher);
     let _ = std::fs::remove_dir(bin_dir);
     if let Some(run_dir) = bin_dir.parent() {
@@ -766,216 +1410,5 @@ fn remove_launcher_dir(bin_dir: &Path) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Cursor;
-
-    fn open_params(path: String) -> OpenParams {
-        OpenParams {
-            path,
-            line: None,
-            column: None,
-            focus: true,
-        }
-    }
-
-    fn read_error(bytes: Vec<u8>) -> ReadRequestError {
-        match read_request(&mut Cursor::new(bytes)) {
-            Ok(_) => panic!("request was unexpectedly accepted"),
-            Err(error) => error,
-        }
-    }
-
-    #[test]
-    fn request_ids_are_bounded_and_log_safe() {
-        assert!(valid_request_id("1234-55_test.ok"));
-        assert!(!valid_request_id(""));
-        assert!(!valid_request_id("has a space"));
-        assert!(!valid_request_id("line\nbreak"));
-        assert!(!valid_request_id(&"x".repeat(129)));
-    }
-
-    #[test]
-    fn token_comparison_checks_every_byte() {
-        assert!(constant_time_eq(b"abcdef", b"abcdef"));
-        assert!(!constant_time_eq(b"abcdef", b"abcdeg"));
-        assert!(!constant_time_eq(b"short", b"longer"));
-    }
-
-    #[test]
-    fn request_reader_enforces_framing_and_size_boundaries() {
-        let mut exact = vec![b' '; MAX_MESSAGE_BYTES];
-        exact[MAX_MESSAGE_BYTES - 1] = b'\n';
-        let error = read_error(exact);
-        assert_eq!(error.code, "invalid_json");
-
-        let mut oversized = vec![b' '; MAX_MESSAGE_BYTES];
-        oversized.push(b'\n');
-        let error = read_error(oversized);
-        assert_eq!(error.code, "message_too_large");
-
-        let error = read_error(b"{}".to_vec());
-        assert_eq!(error.code, "invalid_request");
-    }
-
-    #[test]
-    fn request_reader_preserves_a_safe_id_for_shape_errors() {
-        let bytes = br#"{"id":"shape-test","protocol":"bad"}
-"#;
-        let error = read_error(bytes.to_vec());
-        assert_eq!(error.code, "invalid_json");
-        assert_eq!(error.response_id, "shape-test");
-    }
-
-    #[test]
-    fn open_target_validation_rejects_invalid_bounds_and_directories() {
-        let error = normalize_open_target(open_params(String::new())).expect_err("reject empty");
-        assert_eq!(error.0, "invalid_params");
-
-        let error = normalize_open_target(open_params("x".repeat(16 * 1024 + 1)))
-            .expect_err("reject oversized path");
-        assert_eq!(error.0, "invalid_params");
-
-        let mut params = open_params("unused".into());
-        params.line = Some(0);
-        let error = normalize_open_target(params).expect_err("reject zero line");
-        assert_eq!(error.0, "invalid_params");
-
-        let temp = tempfile::tempdir().expect("temp directory");
-        let error = normalize_open_target(open_params(temp.path().to_string_lossy().into_owned()))
-            .expect_err("reject directory");
-        assert_eq!(error.0, "not_a_file");
-    }
-
-    #[test]
-    fn open_authorization_is_read_only() {
-        let authorized = tempfile::tempdir().expect("authorized directory");
-        let outside = tempfile::tempdir().expect("outside directory");
-        let outside_file = outside.path().join("outside.rs");
-        std::fs::write(&outside_file, b"fn main() {}\n").expect("write outside file");
-        let outside_file = std::fs::canonicalize(outside_file).expect("canonical outside file");
-        let registry = workspace::WorkspaceRegistry::default();
-        registry
-            .authorize(authorized.path())
-            .expect("authorize workspace");
-
-        let error = require_authorized_open_target(&registry, &outside_file)
-            .expect_err("reject outside file");
-
-        assert_eq!(error.0, "path_not_accessible");
-        assert!(!registry.is_authorized(&outside_file));
-    }
-
-    #[test]
-    fn shutdown_stops_advertising_shell_credentials() {
-        let state = ControlState::default();
-        assert!(state
-            .0
-            .runtime
-            .set(RuntimeInfo {
-                address: "127.0.0.1:4312".into(),
-                token: "a".repeat(64),
-                descriptor_path: PathBuf::from("unused-control.json"),
-                cli_path: None,
-                launcher_dir: None,
-            })
-            .is_ok());
-        assert!(state.shell_env(7).is_some());
-        state.shutdown();
-        assert!(state.shell_env(7).is_none());
-    }
-
-    #[test]
-    fn launcher_cleanup_preserves_live_pids_and_expires_other_stale_entries() {
-        let now = SystemTime::UNIX_EPOCH + STALE_LAUNCHER_MAX_AGE * 2;
-        assert!(!launcher_dir_is_stale(
-            "42",
-            Some(SystemTime::UNIX_EPOCH),
-            now,
-            |pid| pid == 42
-        ));
-        assert!(launcher_dir_is_stale("43", Some(now), now, |_| false));
-        assert!(launcher_dir_is_stale(
-            "invalid",
-            Some(SystemTime::UNIX_EPOCH),
-            now,
-            |_| true
-        ));
-        assert!(!launcher_dir_is_stale("invalid", Some(now), now, |_| true));
-    }
-
-    #[test]
-    fn stale_pid_launcher_directories_are_removed() {
-        let temp = tempfile::tempdir().expect("temp directory");
-        let descriptor = temp.path().join("control.json");
-        let stale = temp.path().join("run").join(u32::MAX.to_string());
-        std::fs::create_dir_all(stale.join("bin")).expect("create stale launcher");
-
-        sweep_stale_launcher_dirs(&descriptor);
-
-        assert!(!stale.exists());
-    }
-
-    #[test]
-    fn launcher_exposes_the_public_command() {
-        let temp = tempfile::tempdir().expect("temp directory");
-        let cli = temp.path().join(if cfg!(windows) {
-            "terax-cli.exe"
-        } else {
-            "terax-cli"
-        });
-        std::fs::write(&cli, b"cli").expect("write fake CLI");
-        let descriptor = temp.path().join("control.json");
-
-        let bin_dir = prepare_cli_launcher(&descriptor, &cli).expect("prepare launcher");
-        let launcher = bin_dir.join(if cfg!(windows) { "terax.exe" } else { "terax" });
-        assert_eq!(std::fs::read(&launcher).expect("read launcher"), b"cli");
-
-        remove_launcher_dir(&bin_dir);
-        assert!(!launcher.exists());
-    }
-
-    #[test]
-    fn descriptor_cleanup_preserves_a_newer_instance() {
-        let temp = tempfile::tempdir().expect("temp directory");
-        let path = temp.path().join("control.json");
-        let descriptor = ControlDescriptor {
-            protocol: PROTOCOL_VERSION,
-            address: "127.0.0.1:4312".into(),
-            token: "b".repeat(64),
-            pid: 22,
-            app_version: "test".into(),
-        };
-        write_descriptor(&path, &descriptor).expect("write descriptor");
-
-        remove_own_descriptor(&path, &"a".repeat(64));
-        assert!(path.exists());
-
-        remove_own_descriptor(&path, &descriptor.token);
-        assert!(!path.exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn descriptor_is_private_to_the_current_user() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let temp = tempfile::tempdir().expect("temp directory");
-        let path = temp.path().join("control.json");
-        let descriptor = ControlDescriptor {
-            protocol: PROTOCOL_VERSION,
-            address: "127.0.0.1:4312".into(),
-            token: "a".repeat(64),
-            pid: 11,
-            app_version: "test".into(),
-        };
-        write_descriptor(&path, &descriptor).expect("write descriptor");
-
-        let mode = std::fs::metadata(path)
-            .expect("descriptor metadata")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
-    }
-}
+#[path = "tests/control.rs"]
+mod tests;

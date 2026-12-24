@@ -1,12 +1,13 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Terax",
-  "version": "0.9.0-cn",
+  "version": "1.0.1-cn",
   "identifier": "app.crynta.terax",
   "build": {
     "beforeDevCommand": "pnpm build:cli:dev && pnpm dev",
     "devUrl": "http://localhost:1420",
     "beforeBuildCommand": "pnpm build:cli && pnpm build",
+    "features": ["native-vt"],
     "frontendDist": "../dist",
     "removeUnusedCommands": true
   },
@@ -22,17 +23,14 @@
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
         "visible": false,
-        "transparent": true,
         "dragDropEnabled": true
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: asset: https://asset.localhost blob:; media-src 'self' asset: https://asset.localhost blob:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https: http://localhost:* http://127.0.0.1:*; frame-src 'self' http: https: asset: https://asset.localhost; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'",
+      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: asset: http://asset.localhost https://asset.localhost blob:; media-src 'self' asset: http://asset.localhost https://asset.localhost blob:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost terax-pty: http://terax-pty.localhost terax-state: http://terax-state.localhost https: http://localhost:* http://127.0.0.1:*; frame-src 'self' http: https: asset: http://asset.localhost https://asset.localhost; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
       "assetProtocol": {
         "enable": true,
-        "scope": [
-          "**"
-        ]
+        "scope": []
       }
     }
   },
@@ -45,7 +43,7 @@
       "../packages/ghostty-core/LICENSE": "licenses/terminal/ghostty-web.txt",
       "../packages/ghostty-core/adapted/LICENSE.ghostty": "licenses/terminal/ghostty.txt",
       "../packages/ghostty-core/adapted/LICENSE.restty": "licenses/terminal/restty.txt",
-      "../src/modules/terminal/ghostty/webgl/LICENSE.xterm-js": "licenses/terminal/xterm-js.txt"
+      "../web/src/features/terminal/ghostty/webgl/LICENSE.xterm-js": "licenses/terminal/xterm-js.txt"
     },
     "targets": "all",
     "createUpdaterArtifacts": false,
@@ -104,66 +102,25 @@
         "role": "Editor",
         "mimeType": "text/plain",
         "ext": [
-          "json",
-          "jsonc",
-          "txt",
-          "log",
-          "csv",
-          "tsv",
-          "md",
-          "markdown",
-          "mdx",
-          "js",
-          "mjs",
-          "cjs",
-          "jsx",
-          "ts",
-          "tsx",
-          "mts",
-          "cts",
-          "java",
-          "kt",
-          "kts",
-          "gradle",
-          "py",
-          "rb",
-          "php",
-          "go",
-          "rs",
-          "swift",
-          "dart",
-          "lua",
-          "c",
-          "h",
-          "cpp",
-          "cc",
-          "hpp",
-          "hh",
-          "cs",
-          "html",
-          "htm",
-          "css",
-          "scss",
-          "sass",
-          "less",
-          "vue",
-          "svelte",
-          "xml",
-          "yaml",
-          "yml",
-          "toml",
-          "ini",
-          "cfg",
-          "conf",
-          "properties",
-          "sh",
-          "bash",
-          "zsh",
-          "sql",
-          "graphql",
-          "proto"
+          "json", "jsonc", "txt", "log", "csv", "tsv",
+          "md", "markdown", "mdx",
+          "js", "mjs", "cjs", "jsx", "ts", "tsx", "mts", "cts",
+          "java", "kt", "kts", "gradle",
+          "py", "rb", "php", "go", "rs", "swift", "dart", "lua",
+          "c", "h", "cpp", "cc", "hpp", "hh", "cs",
+          "html", "htm", "css", "scss", "sass", "less", "vue", "svelte",
+          "xml", "yaml", "yml", "toml", "ini", "cfg", "conf", "properties",
+          "sh", "bash", "zsh", "sql", "graphql", "proto"
         ]
       }
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDNCQUJGRDhBQjYwRTM0NjkKUldScE5BNjJpdjJyT3dIN0dqbUpHaDA4QW1GaDVmTTllRXdZVk96dFNTRUZ3Y2hiVGszYjFqRloK",
+      "endpoints": [
+        "https://github.com/JackalEthen/terax-ai-cn/releases/latest/download/latest.json"
+      ]
+    }
   }
 }

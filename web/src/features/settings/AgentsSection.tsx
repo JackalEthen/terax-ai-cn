@@ -1,0 +1,175 @@
+import { commands, type OrchSummary_Serialize } from "@/core/commands";
+import { IS_WINDOWS } from "@/core/platform";
+import { useTopic } from "@/core/state";
+import {
+  AGENT_LAUNCHERS,
+  type AgentLauncherId,
+  displayAgent,
+} from "@/features/agents";
+import { Button } from "@/ui/button";
+import { toast } from "@/ui/toast";
+import {
+  createMemo,
+  createSignal,
+  For,
+  onSettled,
+  Show,
+  untrack,
+} from "solid-js";
+import { AgentSetupRow } from "./AgentSetup";
+import {
+  AgentRow,
+  AlertsLine,
+  ProgramLine,
+  StartCommandLine,
+} from "./agents/AgentRow";
+import { createAgentSetup } from "./agents/setup";
+import { showWelcome } from "./showWelcome";
+import { describeError, FactRow, SectionHeader, SettingGroup } from "./form";
+import { t } from "@/i18n";
+
+const MAIN = ["claude", "codex"] as const;
+const OTHERS = AGENT_LAUNCHERS.filter(
+  ({ id }) => !(MAIN as readonly string[]).includes(id),
+);
+
+function usePath(agent: AgentLauncherId) {
+  const [path, setPath] = createSignal<string | null>();
+  onSettled(() => {
+    let active = true;
+    // People install agents in a terminal and come back.
+    const look = () =>
+      void commands
+        .lspDetect(agent)
+        .catch(() => null)
+        .then((found) => {
+          if (active) setPath(found);
+        });
+    look();
+    window.addEventListener("focus", look);
+    return () => {
+      active = false;
+      window.removeEventListener("focus", look);
+    };
+  });
+  return path;
+}
+
+function OtherAgent(props: { agent: AgentLauncherId; path: string }) {
+  const agent = untrack(() => props.agent);
+  const hooks = AGENT_LAUNCHERS.some(
+    (item) => item.id === agent && item.supportsHooks,
+  );
+  const [open, setOpen] = createSignal(false);
+  const [alerts, setAlerts] = createSignal<boolean>();
+  onSettled(() => {
+    let active = true;
+    if (hooks)
+      void commands
+        .agentHooksStatus(agent)
+        .catch(() => false)
+        .then((on) => {
+          if (active) setAlerts(on);
+        });
+    return () => {
+      active = false;
+    };
+  });
+  const text = () =>
+    alerts() === undefined
+      ? t("Installed")
+      : alerts()
+        ? t("Installed, alerts on")
+        : t("Installed, alerts off");
+  return (
+    <AgentRow agent={agent} state={text()} open={open()} onOpen={setOpen}>
+      <Show when={hooks}>
+        <AlertsLine agent={agent} on={alerts()} changed={setAlerts} />
+      </Show>
+      <StartCommandLine agent={agent} />
+      <ProgramLine path={props.path} />
+    </AgentRow>
+  );
+}
+
+export function AgentsSection() {
+  const summary = useTopic("orchestration:summary") as {
+    readonly value?: OrchSummary_Serialize;
+  };
+  const main = MAIN.map((agent) => ({
+    agent,
+    setup: createAgentSetup(agent),
+    path: usePath(agent),
+  }));
+  const others = OTHERS.map(({ id }) => ({ id, path: usePath(id) }));
+  const found = createMemo(() => others.filter(({ path }) => path()));
+  const missing = createMemo(() =>
+    others.filter(({ path }) => path() === null),
+  );
+
+  return (
+    <div class="flex flex-col gap-6">
+      <div class="flex items-center justify-between">
+        <SectionHeader title={t("Agents")} />
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() =>
+            void showWelcome("agents").catch((e) =>
+              toast.error(describeError(e)),
+            )
+          }
+        >
+          
+          {t("Set up agents")}
+        </Button>
+      </div>
+      <SettingGroup>
+        <For each={main}>
+          {({ agent, setup, path }) => (
+            <AgentSetupRow
+              agent={agent}
+              setup={setup}
+              path={path()}
+              connector={summary.value?.connectors.find(
+                ({ kind }) => kind === agent,
+              )}
+            />
+          )}
+        </For>
+      </SettingGroup>
+
+      <SettingGroup
+        title={t("Other agents")}
+        setting="agent.others"
+        bare={!found().length}
+        note={
+          missing().length ? t("Not installed: {0}.", [missing()
+                .map(({ id }) => displayAgent(id))
+                .join(", ")]) : found().length ? undefined : t("Checking.")
+        }
+      >
+        <For each={found()}>
+          {({ id, path }) => <OtherAgent agent={id} path={path() ?? ""} />}
+        </For>
+      </SettingGroup>
+
+      <SettingGroup
+        title={t("Worker permissions and limits")}
+        note={
+          IS_WINDOWS ? t("Workers require macOS or Linux.") : t("The agent that starts a worker can choose its model.")
+        }
+      >
+        <FactRow setting="workers.access">{t("No network")}</FactRow>
+        <FactRow setting="workers.prompts">{t("You decide")}</FactRow>
+        <FactRow
+          setting="workers.limits"
+          description={t("30 starts per hour. Workers can delegate one level further.")}
+        >
+          
+          {t("8 per project, 16 in all")}
+        </FactRow>
+      </SettingGroup>
+    </div>
+  );
+}

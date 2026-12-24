@@ -69,6 +69,94 @@ pub fn build_command(
     }
 }
 
+/// Temporary until Claude accepts our direct Kitty probe. Remove this
+/// opt-in to retire the shim. Never set Claude variables on the PTY itself.
+pub(super) fn direct_images(cmd: &mut CommandBuilder, native: bool) {
+    cmd.env_remove("TERAX_DIRECT_IMAGES");
+    if !native {
+        return;
+    }
+    let Some(program) = cmd.get_argv().first() else {
+        return;
+    };
+    match std::path::Path::new(program)
+        .file_name()
+        .and_then(|s| s.to_str())
+    {
+        Some("zsh" | "bash" | "bash.exe") => cmd.env("TERAX_DIRECT_IMAGES", "1"),
+        #[cfg(unix)]
+        Some("fish") => {
+            cmd.arg("-C");
+            cmd.arg(include_str!("scripts/claude-images.fish"));
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_native_integrated_shells_opt_in() {
+    for (shell, native, enabled) in [
+        ("zsh", true, true),
+        ("bash", true, true),
+        ("bash", false, false),
+        ("wsl.exe", true, false),
+        ("ssh", true, false),
+        ("tmux", true, false),
+    ] {
+        let mut cmd = CommandBuilder::new(shell);
+        cmd.env("TERAX_DIRECT_IMAGES", "1");
+        cmd.env("CLAUDE_CODE_FORCE_TERMINAL_IMAGES", "0");
+        direct_images(&mut cmd, native);
+        assert_eq!(cmd.get_env("TERAX_DIRECT_IMAGES").is_some(), enabled);
+        assert_eq!(
+            cmd.get_env("CLAUDE_CODE_FORCE_TERMINAL_IMAGES"),
+            Some(std::ffi::OsStr::new("0"))
+        );
+    }
+}
+
+/// Preserve the shell behind the WSL launcher for shell-specific input quoting.
+pub fn launched_shell(cmd: &mut CommandBuilder) -> String {
+    let program = cmd
+        .get_argv()
+        .first()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if program.eq_ignore_ascii_case("wsl.exe") {
+        let shell = cmd
+            .get_env("TERAX_WSL_LOGIN_SHELL")
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        cmd.env_remove("TERAX_WSL_LOGIN_SHELL");
+        shell
+    } else {
+        program
+    }
+}
+
+#[cfg(test)]
+mod launched_shell_tests {
+    use super::*;
+
+    #[test]
+    fn wsl_preserves_the_resolved_shell_instead_of_the_launcher() {
+        for shell in [
+            "/usr/bin/pwsh",
+            "/bin/bash",
+            "/usr/bin/fish",
+            "/usr/bin/unknown",
+        ] {
+            let mut cmd = CommandBuilder::new("wsl.exe");
+            cmd.env("TERAX_WSL_LOGIN_SHELL", shell);
+            assert_eq!(launched_shell(&mut cmd), shell);
+            assert!(cmd.get_env("TERAX_WSL_LOGIN_SHELL").is_none());
+        }
+        let mut direct = CommandBuilder::new("powershell.exe");
+        assert_eq!(launched_shell(&mut direct), "powershell.exe");
+    }
+}
+
 // Honor the override only if it matches an enumerated shell, so a tampered
 // setting can't spawn an arbitrary binary across the IPC boundary.
 fn sanitize_shell_override(shell: Option<String>) -> Option<String> {
@@ -103,7 +191,7 @@ pub fn detect_shell_name() -> String {
     }
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, specta::Type)]
 pub struct ShellInfo {
     pub name: String,
     pub path: String,
@@ -143,6 +231,72 @@ fn ensure_utf8_locale(cmd: &mut CommandBuilder) {
     cmd.env("LANG", fallback);
 }
 
+pub(super) fn agent_command(
+    argv: Vec<String>,
+    cwd: String,
+    control: Option<ShellControlEnv>,
+    native: bool,
+) -> Result<CommandBuilder, String> {
+    let binary = match argv.as_slice() {
+        [binary, action, id]
+            if ((binary == "claude" && action == "--resume")
+                || (binary == "codex" && action == "resume"))
+                && terax_orchestrator::valid_thread_id(id) =>
+        {
+            binary
+        }
+        [binary, remote, url, action, id]
+            if binary == "codex"
+                && remote == "--remote"
+                && url == "unix://"
+                && action == "resume"
+                && terax_orchestrator::valid_thread_id(id) =>
+        {
+            binary
+        }
+        [binary, action, id]
+            if binary == "claude"
+                && action == "attach"
+                && id.len() == 8
+                && id.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            binary
+        }
+        _ => return Err("Invalid agent command".into()),
+    };
+    let program = crate::modules::lsp::env::resolve_binary(binary).ok_or("Agent CLI not found")?;
+    let mut command = CommandBuilder::new(program);
+    command.args(&argv[1..]);
+    apply_common(&mut command, None, false, control.as_ref());
+    command.cwd(cwd);
+    resume_images(&mut command, binary, native);
+    Ok(command)
+}
+
+// List resumes and foreground attaches bypass shell integration. Only a
+// validated, interactive Claude argv reaches this point, never a worker.
+fn resume_images(cmd: &mut CommandBuilder, binary: &str, native: bool) {
+    const SWITCH: &str = "CLAUDE_CODE_FORCE_TERMINAL_IMAGES";
+    if native
+        && binary == "claude"
+        && cmd.get_env(SWITCH).is_none()
+        && [
+            "TMUX",
+            "STY",
+            "ZELLIJ",
+            "ZELLIJ_SESSION_NAME",
+            "SSH_CONNECTION",
+            "SSH_TTY",
+            "SSH_CLIENT",
+            "TERAX_MANAGED_WORKER",
+        ]
+        .iter()
+        .all(|key| cmd.get_env(*key).is_none_or(|value| value.is_empty()))
+    {
+        cmd.env(SWITCH, "1");
+    }
+}
+
 fn apply_common(
     cmd: &mut CommandBuilder,
     cwd: Option<String>,
@@ -154,6 +308,9 @@ fn apply_common(
     cmd.env("TERAX_TERMINAL", "1");
     if blocks {
         cmd.env("TERAX_BLOCKS", "1");
+    } else {
+        // A nested terminal can inherit its parent's block-mode setting.
+        cmd.env_remove("TERAX_BLOCKS");
     }
     let appimage_overrides = workspace::appimage_env_overrides();
     let clean_path = match appimage_overrides.iter().find(|(key, _)| *key == "PATH") {
@@ -217,8 +374,16 @@ mod unix {
     const ZSHENV: &str = include_str!("scripts/zshenv.zsh");
     const ZPROFILE: &str = include_str!("scripts/zprofile.zsh");
     const ZLOGIN: &str = include_str!("scripts/zlogin.zsh");
-    const ZSHRC: &str = include_str!("scripts/zshrc.zsh");
-    const BASHRC: &str = include_str!("scripts/bashrc.bash");
+    const ZSHRC: &str = concat!(
+        include_str!("scripts/zshrc.zsh"),
+        "\n",
+        include_str!("scripts/claude-images.sh")
+    );
+    const BASHRC: &str = concat!(
+        include_str!("scripts/bashrc.bash"),
+        "\n",
+        include_str!("scripts/claude-images.sh")
+    );
     const FISH_INIT: &str = include_str!("scripts/init.fish");
 
     pub enum Shell {
@@ -321,15 +486,40 @@ mod unix {
         Ok(cmd)
     }
 
+    /// What the child zsh gets as `TERAX_USER_ZDOTDIR`.
+    #[derive(Debug, PartialEq, Eq)]
+    enum UserZdotdir {
+        /// The inherited `ZDOTDIR` is the user's own.
+        Set(String),
+        /// This app was started from a zsh that Terax integrated: `ZDOTDIR` is
+        /// the integration directory and the inherited variable still names
+        /// the user's.
+        Keep,
+        /// No `ZDOTDIR`: a left-over value must not outlive what it described.
+        Clear,
+    }
+
+    fn user_zdotdir_for(inherited_zdotdir: Option<&str>, integration: &Path) -> UserZdotdir {
+        match inherited_zdotdir.filter(|value| !value.is_empty()) {
+            Some(user) if Path::new(user) != integration => UserZdotdir::Set(user.to_string()),
+            Some(_) => UserZdotdir::Keep,
+            None => UserZdotdir::Clear,
+        }
+    }
+
     fn apply_shell_init(cmd: &mut CommandBuilder, shell: &Shell, shell_path: &str) {
         match shell {
             Shell::Zsh => {
                 match prepare_zdotdir() {
                     Ok(zdotdir) => {
                         // Guard against Terax-in-Terax :)
-                        if let Ok(user_zd) = std::env::var("ZDOTDIR") {
-                            if Path::new(&user_zd) != zdotdir.as_path() {
-                                cmd.env("TERAX_USER_ZDOTDIR", user_zd);
+                        match user_zdotdir_for(std::env::var("ZDOTDIR").ok().as_deref(), &zdotdir) {
+                            UserZdotdir::Set(user) => {
+                                cmd.env("TERAX_USER_ZDOTDIR", user);
+                            }
+                            UserZdotdir::Keep => {}
+                            UserZdotdir::Clear => {
+                                cmd.env_remove("TERAX_USER_ZDOTDIR");
                             }
                         }
                         cmd.env("ZDOTDIR", &zdotdir);
@@ -467,6 +657,45 @@ mod unix {
         }
 
         #[test]
+        fn the_users_zdotdir_survives_a_terax_started_from_an_integrated_zsh() {
+            let integration = Path::new("/cache/terax/shell-integration/zsh");
+            assert_eq!(
+                user_zdotdir_for(Some("/home/me/.config/zsh"), integration),
+                UserZdotdir::Set("/home/me/.config/zsh".into())
+            );
+            // Launched by a command in another Terax terminal: keep the
+            // TERAX_USER_ZDOTDIR it inherited.
+            assert_eq!(
+                user_zdotdir_for(Some("/cache/terax/shell-integration/zsh"), integration),
+                UserZdotdir::Keep
+            );
+            assert_eq!(user_zdotdir_for(None, integration), UserZdotdir::Clear);
+            assert_eq!(user_zdotdir_for(Some(""), integration), UserZdotdir::Clear);
+        }
+
+        #[test]
+        fn zsh_starts_from_the_integration_dir_and_forgets_a_stale_user_zdotdir() {
+            let mut cmd = CommandBuilder::new("/bin/zsh");
+            cmd.env("TERAX_USER_ZDOTDIR", "/left/over/from/a/parent/terminal");
+            apply_shell_init(&mut cmd, &Shell::Zsh, "/bin/zsh");
+            let zdotdir = cmd.get_env("ZDOTDIR").expect("ZDOTDIR is set");
+            assert!(Path::new(zdotdir).ends_with("shell-integration/zsh"));
+            assert!(cmd.get_argv().iter().any(|arg| arg == "-l"));
+            match std::env::var("ZDOTDIR") {
+                Ok(user) if !user.is_empty() && Path::new(&user) != Path::new(zdotdir) => {
+                    assert_eq!(
+                        cmd.get_env("TERAX_USER_ZDOTDIR"),
+                        Some(std::ffi::OsStr::new(&user))
+                    );
+                }
+                _ => assert_eq!(cmd.get_env("TERAX_USER_ZDOTDIR"), None),
+            }
+            for file in [".zshenv", ".zprofile", ".zshrc", ".zlogin"] {
+                assert!(Path::new(zdotdir).join(file).is_file(), "{file}");
+            }
+        }
+
+        #[test]
         fn builds_unix_fish_launch_with_post_config_rewrap() {
             let mut cmd = CommandBuilder::new("/usr/bin/fish");
             apply_shell_init(&mut cmd, &Shell::Fish, "/usr/bin/fish");
@@ -560,9 +789,16 @@ mod windows {
             .unwrap_or_default();
         let is_powershell = shell_name == "pwsh.exe" || shell_name == "powershell.exe";
         let is_bash = shell_name == "bash.exe";
+        let is_cmd = shell_name == "cmd.exe";
 
         let mut cmd = CommandBuilder::new(&shell_path);
         super::apply_common(&mut cmd, cwd, blocks, control.as_ref());
+
+        if is_cmd {
+            let host = std::env::var("COMPUTERNAME").unwrap_or_default();
+            let existing = std::env::var("PROMPT").ok();
+            cmd.env("PROMPT", super::cmd_prompt(&host, existing.as_deref()));
+        }
 
         if is_powershell {
             match prepare_ps_profile() {
@@ -657,6 +893,7 @@ mod windows {
             integration,
         );
         let mut cmd = CommandBuilder::new("wsl.exe");
+        cmd.env("TERAX_WSL_LOGIN_SHELL", &shell_path);
         for arg in &spec.args {
             cmd.arg(arg);
         }
@@ -706,6 +943,7 @@ mod windows {
             }
             (ShellKind::Fish, WslShellIntegration::Fish) => {
                 args.push("env".to_string());
+                args.push("TERAX_TERMINAL=1".to_string());
                 args.push("fish_features=no-mark-prompt".to_string());
                 args.push(shell_path.to_string());
                 args.push("-i".to_string());
@@ -813,7 +1051,12 @@ mod windows {
         let dir = integration_root()?.join("bash");
         fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         let rc = dir.join("bashrc");
-        write_if_changed(&rc, &normalize_script(super::bashrc_script()))?;
+        let script = [
+            super::bashrc_script(),
+            include_str!("scripts/claude-images.sh"),
+        ]
+        .join("\n");
+        write_if_changed(&rc, &normalize_script(&script))?;
         Ok(rc)
     }
 
@@ -1024,6 +1267,7 @@ mod windows {
                     "/home/vinicios/repo".to_string(),
                     "--exec".to_string(),
                     "env".to_string(),
+                    "TERAX_TERMINAL=1".to_string(),
                     "fish_features=no-mark-prompt".to_string(),
                     "/usr/bin/fish".to_string(),
                     "-i".to_string(),
@@ -1055,6 +1299,25 @@ mod windows {
             );
         }
     }
+}
+
+/// `PROMPT` for `cmd.exe`, which has no prompt hook but expands `$E` (escape)
+/// and `$P` (drive and path) each time it prints one. The OSC 7 it emits ahead
+/// of the user's own prompt is what keeps the explorer and breadcrumb on the
+/// shell's directory; the path arrives with backslashes and is not escaped, so
+/// the frontend reads it leniently.
+#[cfg(any(windows, test))]
+fn cmd_prompt(host: &str, existing: Option<&str>) -> String {
+    const REPORT_CWD: &str = "$E]7;file://";
+    let existing = existing.map(str::trim).filter(|p| !p.is_empty());
+    if existing.is_some_and(|p| p.contains(REPORT_CWD)) {
+        return existing.unwrap_or_default().to_string();
+    }
+    let host: String = host
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    format!("{REPORT_CWD}{host}/$P$E\\{}", existing.unwrap_or("$P$G"))
 }
 
 #[cfg(windows)]
@@ -1103,7 +1366,31 @@ mod tests {
 
     use portable_pty::CommandBuilder;
 
-    use super::{apply_common, sanitize_shell_override, ShellControlEnv};
+    use super::{apply_common, cmd_prompt, sanitize_shell_override, ShellControlEnv};
+
+    #[test]
+    fn cmd_prompt_reports_the_cwd_before_the_users_own_prompt() {
+        assert_eq!(
+            cmd_prompt("BOX-1", None),
+            "$E]7;file://BOX-1/$P$E\\$P$G".to_string()
+        );
+        assert_eq!(
+            cmd_prompt("BOX-1", Some("  [$P] $G ")),
+            "$E]7;file://BOX-1/$P$E\\[$P] $G".to_string()
+        );
+        assert_eq!(cmd_prompt("", Some("")), "$E]7;file:///$P$E\\$P$G");
+    }
+
+    #[test]
+    fn cmd_prompt_is_not_stacked_and_keeps_the_host_inert() {
+        let once = cmd_prompt("BOX", None);
+        assert_eq!(cmd_prompt("BOX", Some(&once)), once);
+        // The host is spliced into an escape sequence: nothing but a name survives.
+        assert_eq!(
+            cmd_prompt("a$E]52;c;x$E\\b", None),
+            "$E]7;file://aE52cxEb/$P$E\\$P$G"
+        );
+    }
 
     #[test]
     fn rejects_non_enumerated_override() {
@@ -1118,6 +1405,32 @@ mod tests {
     fn empty_or_missing_override_is_none() {
         assert_eq!(sanitize_shell_override(Some("   ".into())), None);
         assert_eq!(sanitize_shell_override(None), None);
+    }
+
+    #[test]
+    fn common_env_sets_terminal_basics_without_control_context() {
+        let mut command = CommandBuilder::new("shell");
+        command.env_clear();
+        apply_common(&mut command, None, false, None);
+
+        assert_eq!(command.get_env("TERM"), Some(OsStr::new("xterm-256color")));
+        assert_eq!(command.get_env("COLORTERM"), Some(OsStr::new("truecolor")));
+        assert_eq!(command.get_env("TERAX_TERMINAL"), Some(OsStr::new("1")));
+        assert_eq!(command.get_env("TERAX_BLOCKS"), None);
+        assert_eq!(command.get_env("TERAX_CONTROL_ADDR"), None);
+        assert_eq!(command.get_env("TERAX_CONTROL_TOKEN"), None);
+        assert_eq!(command.get_env("TERAX_PANE_ID"), None);
+    }
+
+    #[test]
+    fn block_mode_follows_the_pane_even_if_the_parent_enabled_it() {
+        let mut command = CommandBuilder::new("shell");
+        command.env("TERAX_BLOCKS", "1");
+        apply_common(&mut command, None, false, None);
+        assert_eq!(command.get_env("TERAX_BLOCKS"), None);
+
+        apply_common(&mut command, None, true, None);
+        assert_eq!(command.get_env("TERAX_BLOCKS"), Some(OsStr::new("1")));
     }
 
     #[test]
@@ -1151,5 +1464,50 @@ mod tests {
                 .and_then(|path| std::env::split_paths(path).next()),
             Some(std::path::PathBuf::from("/app/bin"))
         );
+    }
+    #[test]
+    fn foreground_resume_preserves_pane_and_user_switch() {
+        let switch = "CLAUDE_CODE_FORCE_TERMINAL_IMAGES";
+        for (binary, native, blocker, expected) in [
+            ("claude", true, None, Some("1")),
+            ("claude", false, None, None),
+            ("codex", true, None, None),
+            ("claude", true, Some("TMUX"), None),
+            ("claude", true, Some("STY"), None),
+            ("claude", true, Some("SSH_CONNECTION"), None),
+            ("claude", true, Some("ZELLIJ"), None),
+            ("claude", true, Some("TERAX_MANAGED_WORKER"), None),
+            ("claude", true, Some(switch), Some("0")),
+        ] {
+            let mut command = CommandBuilder::new(binary);
+            command.env_clear();
+            command.env("TERAX_PANE_ID", "73");
+            command.env("TERAX_CONTROL_TOKEN", "hook");
+            if let Some(key) = blocker {
+                command.env(key, "0");
+            }
+            super::resume_images(&mut command, binary, native);
+            assert_eq!(command.get_env(switch), expected.map(OsStr::new));
+            assert_eq!(command.get_env("TERAX_PANE_ID"), Some(OsStr::new("73")));
+            assert_eq!(
+                command.get_env("TERAX_CONTROL_TOKEN"),
+                Some(OsStr::new("hook"))
+            );
+        }
+    }
+    #[test]
+    fn resume_rejects_an_arbitrary_program_option_or_extra_argument() {
+        let id = "01a282fb-034e-7d33-a2e1-2f67e48f5bea";
+        for args in [
+            vec!["claude", "attach", "--help"],
+            vec!["claude", "attach", "deadc0de", "prompt"],
+            vec!["claude", "attach", "deadcofe"],
+            vec!["bash", "--remote", "unix://", "resume", id],
+            vec!["codex", "--remote", "unix://", "resume", "--help"],
+            vec!["codex", "--remote", "unix://", "resume", id, "prompt"],
+        ] {
+            let argv = args.into_iter().map(String::from).collect();
+            assert!(super::agent_command(argv, "/".into(), None, true).is_err());
+        }
     }
 }

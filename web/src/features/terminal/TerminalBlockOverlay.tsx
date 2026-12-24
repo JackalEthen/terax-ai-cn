@@ -1,0 +1,583 @@
+import { MenuItem } from "@/ui/menu-items";
+import type { Settings_Serialize } from "@/core/commands";
+import { useTopic } from "@/core/state";
+import { DropdownMenu } from "@/ui/menu-popup";
+import { shortcutLabel } from "@/features/shortcuts";
+import { Icon } from "@/ui/Icon";
+import { toast } from "@/ui/toast";
+import { homeRelativePath } from "@/core/homeRelativePath";
+import "@/features/terminal/block/block.css";
+import {
+  ArrowDown01Icon,
+  ArrowUp01Icon,
+  Cancel01Icon,
+  Clock01Icon,
+  CommandLineIcon,
+  ComputerTerminal02Icon,
+  Copy01Icon,
+  MoreHorizontalIcon,
+  Refresh01Icon,
+  Search01Icon,
+  SparklesIcon,
+} from "@hugeicons/core-free-icons";
+import type {
+  BlockMatch,
+  PositionedBlock,
+  VisibleBlocks,
+} from "@/features/terminal/block/lib/blockTypes";
+import { capAttachOutput } from "@/features/terminal/block/lib/outputCap";
+import {
+  ensureGhosttyBlocks,
+  type GhosttyBlockSession,
+  type WatermarkState,
+} from "@/features/terminal/ghostty/ghosttyBlockSessions";
+import {
+  ghosttyBlockCellHeight,
+  submitToGhosttySession,
+} from "@/features/terminal/ghostty/ghosttySession";
+import { writeTerminalClipboard } from "@/features/terminal/lib/terminalClipboard";
+import { isTauri } from "@tauri-apps/api/core";
+import { homeDir } from "@tauri-apps/api/path";
+import {
+  type Accessor,
+  createEffect,
+  createSignal,
+  For,
+  flush,
+  onSettled,
+  Show,
+  untrack,
+} from "solid-js";
+import { t } from "@/i18n";
+
+const EMPTY: VisibleBlocks = { blocks: [], sticky: null, generation: 0 };
+
+function formatDuration(ms: number): string | null {
+  if (!Number.isFinite(ms) || ms <= 0) return null;
+  if (ms < 1000) return `${ms}ms`;
+  const tenths = Math.round(ms / 100);
+  if (tenths < 100) return `${(tenths / 10).toFixed(1)}s`;
+  const seconds = Math.round(ms / 1000);
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) {
+    const rest = seconds % 60;
+    return rest ? `${minutes}m ${rest}s` : `${minutes}m`;
+  }
+  const totalMinutes = Math.round(ms / 60_000);
+  const hours = Math.floor(totalMinutes / 60);
+  const rest = totalMinutes % 60;
+  return rest ? `${hours}h ${rest}m` : `${hours}h`;
+}
+
+function formatTime(ms: number): string {
+  const date = new Date(ms);
+  const hour = String(date.getHours()).padStart(2, "0");
+  const minute = String(date.getMinutes()).padStart(2, "0");
+  return `${hour}:${minute}`;
+}
+
+function sameBlock(
+  a: PositionedBlock | null,
+  b: PositionedBlock | null,
+): boolean {
+  return (
+    a === b ||
+    (!!a &&
+      !!b &&
+      a.id === b.id &&
+      a.command === b.command &&
+      a.canRerun === b.canRerun &&
+      a.cwd === b.cwd &&
+      a.exitCode === b.exitCode &&
+      a.running === b.running &&
+      a.ok === b.ok &&
+      a.startedAt === b.startedAt &&
+      a.finishedAt === b.finishedAt &&
+      a.top === b.top &&
+      a.bottom === b.bottom &&
+      a.headerTop === b.headerTop)
+  );
+}
+
+function sameViewport(a: VisibleBlocks, b: VisibleBlocks) {
+  return (
+    a.generation === b.generation &&
+    sameBlock(a.sticky, b.sticky) &&
+    a.blocks.length === b.blocks.length &&
+    a.blocks.every((block, index) => sameBlock(block, b.blocks[index]))
+  );
+}
+
+function copy(text: string | Promise<string>, message: string) {
+  void writeTerminalClipboard(text).then(
+    () => toast.success(message),
+    () => toast.error(t("Could not copy this block"), { id: "terminal-copy" }),
+  );
+}
+
+let homeDirectory: Promise<string | null> | undefined;
+function getHomeDirectory() {
+  homeDirectory ??= homeDir()
+    .then((home) => home.replace(/\\/g, "/").replace(/\/+$/, ""))
+    .catch(() => null);
+  return homeDirectory;
+}
+
+export default function TerminalBlockOverlay(props: {
+  leafId: number;
+  visible: boolean;
+  onAttachToChat?: (text: string) => void;
+}) {
+  const leafId = untrack(() => props.leafId);
+  const state = ensureGhosttyBlocks(leafId);
+  const [viewport, setViewport] = createSignal(EMPTY);
+  const [prompt, setPrompt] = createSignal(false);
+  const [searchId, setSearchId] = createSignal<string>();
+  const [home, setHome] = createSignal<string | null>(null);
+  let last = EMPTY;
+
+  onSettled(() => {
+    let active = true;
+    void getHomeDirectory().then((directory) => {
+      if (active) setHome(directory);
+    });
+    const updateMode = () => setPrompt(state.getMode() === "prompt");
+    const unsubscribeMode = state.subscribeMode(updateMode);
+    updateMode();
+    const updateViewport = () => {
+      const next =
+        state.controller?.visibleBlocks(ghosttyBlockCellHeight(leafId)) ??
+        EMPTY;
+      if (sameViewport(last, next)) return false;
+      if (last.generation !== next.generation) setSearchId(undefined);
+      last = next;
+      setViewport(next);
+      return true;
+    };
+    const unsubscribeViewport = state.subscribeViewport(() => {
+      // Commit changed chrome in the frame that draws its terminal cells.
+      if (updateViewport()) flush();
+    });
+    updateViewport();
+    return () => {
+      active = false;
+      unsubscribeMode();
+      unsubscribeViewport();
+    };
+  });
+
+  const clear = () => state.controller?.clearSearch();
+  const closeSearch = () => {
+    clear();
+    setSearchId(undefined);
+  };
+  const restoreFocus = () => {
+    if (state.getMode() === "prompt") state.focus?.();
+  };
+  createEffect(
+    () => props.visible,
+    (visible) => {
+      if (!visible && searchId() !== undefined) closeSearch();
+    },
+  );
+
+  const toolbar = {
+    prompt,
+    state,
+    onRunAgain: (command: string) => submitToGhosttySession(leafId, command),
+    onSearch: (id: string) => {
+      clear();
+      setSearchId(id);
+    },
+    onRestoreFocus: restoreFocus,
+    get onAttachToChat() {
+      return props.onAttachToChat;
+    },
+  };
+
+  return (
+    <>
+      <Watermark state={state} />
+      <Show when={props.visible}>
+        <div class="pointer-events-none absolute inset-0 z-10 overflow-hidden">
+          <For each={viewport().blocks} keyed={(block) => block.id}>
+            {(block) => (
+              <Show when={!block().running}>
+                <div
+                  class={{ "bt-divider": true, "bt-divider-fail": !block().ok }}
+                  style={{ top: `${block().bottom}px` }}
+                />
+                <div class="bt-bar" style={{ top: `${block().headerTop}px` }}>
+                  <span class="bt-head-meta">
+                    <Show when={block().cwd}>
+                      <span class="bt-cwd">
+                        {homeRelativePath(block().cwd, home())}
+                      </span>
+                    </Show>
+                    <span class="bt-clock">
+                      <Icon icon={Clock01Icon} size={11} strokeWidth={1.75} />
+                      {formatTime(block().startedAt)}
+                    </span>
+                  </span>
+                  <Toolbar block={block} {...toolbar} />
+                </div>
+              </Show>
+            )}
+          </For>
+          <Show when={viewport().sticky}>
+            {(block) => (
+              <div class="bt-sticky">
+                <Icon
+                  class="bt-sticky-icon"
+                  icon={CommandLineIcon}
+                  size={12}
+                  strokeWidth={1.75}
+                />
+                <span class="bt-sticky-cmd">
+                  {block().command || t("command")}
+                </span>
+                <Toolbar block={block} {...toolbar} />
+              </div>
+            )}
+          </Show>
+          <Show when={searchId()} keyed>
+            {(id) => (
+              <BlockSearch
+                clearSearch={clear}
+                searchBlock={(query, signal) =>
+                  state.controller?.searchBlock(id, query, signal) ??
+                  Promise.resolve([])
+                }
+                revealMatch={(match) => state.controller?.revealMatch(match)}
+                onClose={() => {
+                  closeSearch();
+                  restoreFocus();
+                }}
+              />
+            )}
+          </Show>
+        </div>
+      </Show>
+    </>
+  );
+}
+
+function Toolbar(props: {
+  block: Accessor<PositionedBlock>;
+  prompt: Accessor<boolean>;
+  state: GhosttyBlockSession;
+  onRunAgain: (command: string) => void;
+  onSearch: (id: string) => void;
+  onRestoreFocus: () => void;
+  onAttachToChat?: (text: string) => void;
+}) {
+  const duration = () => {
+    const block = props.block();
+    return block.running
+      ? null
+      : formatDuration(block.finishedAt - block.startedAt);
+  };
+  const canRunAgain = () => !props.block().running && props.block().canRerun;
+  const readOutput = async () => {
+    const output = await props.state.controller?.readOutputById(
+      props.block().id,
+    );
+    if (output == null) throw new Error(t("Block is no longer available"));
+    return output;
+  };
+
+  return (
+    <div class="bt-tools">
+      <Show
+        when={
+          !props.block().running &&
+          !props.block().ok &&
+          props.block().exitCode !== null
+        }
+      >
+        <span class="bt-exit">{t("exit")} {props.block().exitCode}</span>
+      </Show>
+      <Show when={duration()}>
+        {(text) => <span class="bt-dur">{text()}</span>}
+      </Show>
+      <Show when={canRunAgain()}>
+        <button
+          type="button"
+          title={t("Run again")}
+          class="bt-btn"
+          disabled={!props.prompt()}
+          onClick={() => props.onRunAgain(props.block().command)}
+        >
+          <Icon icon={Refresh01Icon} size={12.5} strokeWidth={1.75} />
+        </button>
+      </Show>
+      <DropdownMenu
+        label={t("Block actions")}
+        align="end"
+        class="[--menu-content-min-width:11rem]"
+        restoreFocus={props.onRestoreFocus}
+        trigger={(trigger) => (
+          <button
+            type="button"
+            title={t("Block actions")}
+            class="bt-btn"
+            aria-haspopup="menu"
+            aria-expanded={trigger.open() ? "true" : "false"}
+            aria-controls={trigger.open() ? trigger.id : undefined}
+            id={trigger.triggerId}
+            onKeyDown={trigger.onKeyDown}
+            onClick={trigger.toggle}
+          >
+            <Icon icon={MoreHorizontalIcon} size={14} strokeWidth={1.75} />
+          </button>
+        )}
+      >
+        {() => (
+          <>
+            <BlockAction
+              icon={Refresh01Icon}
+              label={t("Run again")}
+              disabled={!canRunAgain() || !props.prompt()}
+              onClick={() => props.onRunAgain(props.block().command)}
+            />
+            <BlockAction
+              icon={Copy01Icon}
+              label={t("Copy command")}
+              disabled={!props.block().command}
+              onClick={() => copy(props.block().command, t("Command copied"))}
+            />
+            <BlockAction
+              icon={ComputerTerminal02Icon}
+              label={t("Copy output")}
+              onClick={() => copy(readOutput(), t("Output copied"))}
+            />
+            <BlockAction
+              icon={Copy01Icon}
+              label={t("Copy command and output")}
+              onClick={() => {
+                const command = props.block().command;
+                copy(
+                  readOutput().then((output) => `$ ${command}\n${output}`),
+                  t("Block copied"),
+                );
+              }}
+            />
+            <BlockAction
+              icon={SparklesIcon}
+              label={t("Ask Terax about this")}
+              disabled={!props.onAttachToChat}
+              onClick={() => {
+                const command = props.block().command;
+                void readOutput().then(
+                  (output) => {
+                    const capped = capAttachOutput(output);
+                    props.onAttachToChat?.(
+                      capped ? `$ ${command}\n${capped}` : `$ ${command}`,
+                    );
+                  },
+                  () => toast.error(t("Could not read this block")),
+                );
+              }}
+            />
+            <BlockAction
+              icon={Search01Icon}
+              label={t("Find in block")}
+              onClick={() => props.onSearch(props.block().id)}
+            />
+          </>
+        )}
+      </DropdownMenu>
+    </div>
+  );
+}
+
+function BlockAction(props: {
+  icon: typeof Copy01Icon;
+  label: string;
+  disabled?: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <MenuItem
+      class="gap-2 text-xs"
+      disabled={props.disabled}
+      onSelect={props.onClick}
+    >
+      <Icon icon={props.icon} size={13} strokeWidth={1.75} />
+      {props.label}
+    </MenuItem>
+  );
+}
+
+function BlockSearch(props: {
+  clearSearch: () => void;
+  searchBlock(query: string, signal: AbortSignal): Promise<BlockMatch[]>;
+  revealMatch(match: BlockMatch): void;
+  onClose(): void;
+}) {
+  const [matches, setMatches] = createSignal<BlockMatch[]>([]);
+  const [index, setIndex] = createSignal(0);
+  const [pending, setPending] = createSignal(false);
+  const [query, setQuery] = createSignal("");
+  let input!: HTMLInputElement;
+  let search: AbortController | undefined;
+
+  onSettled(() => {
+    input.focus();
+    return () => search?.abort();
+  });
+  const run = (text: string) => {
+    search?.abort();
+    props.clearSearch();
+    setMatches([]);
+    setIndex(0);
+    setQuery(text);
+    setPending(!!text);
+    if (!text) return;
+    const controller = new AbortController();
+    search = controller;
+    void props.searchBlock(text, controller.signal).then(
+      (found) => {
+        if (controller.signal.aborted) return;
+        setPending(false);
+        setMatches(found);
+        if (found[0]) props.revealMatch(found[0]);
+      },
+      () => {
+        if (controller.signal.aborted) return;
+        setPending(false);
+        toast.error(t("Could not search this block"));
+      },
+    );
+  };
+  const navigate = (direction: -1 | 1) => {
+    const found = matches();
+    if (!found.length) return;
+    const next = (index() + direction + found.length) % found.length;
+    setIndex(next);
+    props.revealMatch(found[next]);
+  };
+
+  return (
+    <div class="bt-search pointer-events-auto">
+      <Icon icon={Search01Icon} size={12} strokeWidth={1.75} />
+      <input
+        ref={input}
+        class="bt-search-input"
+        aria-label={t("Find in block")}
+        placeholder={t("Find in block")}
+        onInput={(event) => run(event.currentTarget.value)}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") {
+            event.preventDefault();
+            navigate(event.shiftKey ? -1 : 1);
+          } else if (event.key === "Escape") {
+            event.preventDefault();
+            props.onClose();
+          }
+        }}
+      />
+      <span class="bt-search-count">
+        {pending() ? t("Searching") : matches().length ? `${index() + 1}/${matches().length}` : query() ? t("No matches") : ""}
+      </span>
+      <SearchButton
+        title={t("Previous")}
+        icon={ArrowUp01Icon}
+        onClick={() => navigate(-1)}
+      />
+      <SearchButton
+        title={t("Next")}
+        icon={ArrowDown01Icon}
+        onClick={() => navigate(1)}
+      />
+      <SearchButton title={t("Close")} icon={Cancel01Icon} onClick={props.onClose} />
+    </div>
+  );
+}
+
+function SearchButton(props: {
+  title: string;
+  icon: typeof Copy01Icon;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      title={props.title}
+      onClick={props.onClick}
+      class="bt-btn"
+    >
+      <Icon icon={props.icon} size={13} strokeWidth={1.75} />
+    </button>
+  );
+}
+
+function Watermark(props: { state: GhosttyBlockSession }) {
+  const topic = isTauri()
+    ? (useTopic("settings") as { value?: Settings_Serialize })
+    : undefined;
+  const [status, setStatus] = createSignal<WatermarkState>("hidden");
+  const [gone, setGone] = createSignal(false);
+  createEffect(gone, (removed) => {
+    if (removed) return;
+    const update = () => setStatus(props.state.watermark());
+    const unsubscribe = props.state.subscribeContent(update);
+    update();
+    return unsubscribe;
+  });
+  createEffect(status, (next) => {
+    if (next !== "dead") return;
+    const timeout = setTimeout(() => setGone(true), 600);
+    return () => clearTimeout(timeout);
+  });
+
+  return (
+    <Show when={!gone()}>
+      <div
+        aria-hidden="true"
+        class={[
+          "pointer-events-none absolute inset-0 z-[5] flex select-none flex-col items-center justify-center gap-8",
+          "transition-[opacity,transform] duration-500 ease-out",
+          status() === "visible"
+            ? "translate-y-0 opacity-100"
+            : "translate-y-2 opacity-0",
+        ]}
+      >
+        <img
+          src="/logo.png"
+          alt=""
+          draggable={false}
+          class="size-24 rounded-3xl shadow-lg shadow-black/25"
+        />
+        <div class="grid grid-cols-[auto_auto] items-center gap-x-12 gap-y-3 text-[13px]">
+          <Hint label={t("Browse your command history")} keys="↑" />
+          <Hint label={t("Autocomplete paths and commands")} keys={t("Tab")} />
+          <Hint
+            label={t("Ask Terax")}
+            keys={shortcutLabel("ai.toggle", topic?.value?.shortcuts)}
+          />
+        </div>
+      </div>
+    </Show>
+  );
+}
+
+function Hint(props: { label: string; keys: string }) {
+  return (
+    <>
+      <span class="justify-self-start text-muted-foreground/60">
+        {props.label}
+      </span>
+      <span class="flex items-center gap-1 justify-self-end">
+        <For each={props.keys.split(" ")}>
+          {(key) => (
+            <kbd class="inline-flex h-[22px] min-w-[22px] items-center justify-center rounded-md border border-border/45 bg-muted/30 px-1.5 font-sans text-[11px] font-medium text-muted-foreground/80">
+              {key}
+            </kbd>
+          )}
+        </For>
+      </span>
+    </>
+  );
+}

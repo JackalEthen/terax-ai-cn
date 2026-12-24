@@ -1,0 +1,307 @@
+import { MenuItem, MenuLabel } from "@/ui/menu-items";
+import {
+  type EndpointEdit,
+  commands as settingsCommands,
+} from "@/core/settingsBindings";
+import { Icon } from "@/ui/Icon";
+import { toast } from "@/ui/toast";
+import { Add01Icon } from "@hugeicons/core-free-icons";
+import {
+  PROVIDERS,
+  type ProviderId,
+  type ProviderInfo,
+  providerNeedsKey,
+  providerSupportsKey,
+} from "@/features/chat";
+import { createMemo, createSignal, For, Show } from "solid-js";
+import { LoadingNote, SectionHeader, SettingGroup, useSettings } from "./form";
+import { ModelMenu } from "./models/controls";
+import { endpointAccount, useCredentials } from "./models/credentials";
+import { Defaults } from "./models/Defaults";
+import { EndpointCard, localMeta, ProviderCard } from "./models/ProviderCards";
+import { ProviderIcon } from "./models/ProviderIcon";
+import { VoiceInput } from "./models/VoiceInput";
+import { t } from "@/i18n";
+
+const PROVIDER_ACCOUNTS = PROVIDERS.filter((provider) =>
+  providerSupportsKey(provider.id),
+).map((provider) => provider.keyringAccount);
+const ADDABLE = PROVIDERS.filter(
+  (provider) => provider.id !== "openai-compatible",
+);
+
+function ProviderOption(props: {
+  id: ProviderId;
+  label: string;
+  select: () => void;
+}) {
+  return (
+    <MenuItem class="gap-2 text-[12px]" onSelect={props.select}>
+      <ProviderIcon provider={props.id} size={13} />
+      {props.label}
+    </MenuItem>
+  );
+}
+
+function AddProvider(props: {
+  providers: readonly ProviderInfo[];
+  add: (id: ProviderId) => void;
+  addEndpoint: () => void;
+}) {
+  const cloud = createMemo(() =>
+    props.providers.filter((provider) => providerNeedsKey(provider.id)),
+  );
+  const local = createMemo(() =>
+    props.providers.filter((provider) => !providerNeedsKey(provider.id)),
+  );
+  return (
+    <ModelMenu
+      label={t("Add provider")}
+      align="end"
+      class="min-w-55 p-1"
+      bare
+      triggerClass="h-6 gap-1 px-2.5 text-xs"
+      summary={
+        <>
+          <Icon icon={Add01Icon} size={12} strokeWidth={2} />  {t("Add provider")}
+        </>
+      }
+    >
+      {() => (
+        <>
+          <Show when={cloud().length}>
+            <MenuLabel class="px-2 text-[10px] tracking-wide text-muted-foreground uppercase">
+              
+              {t("Cloud")}
+            </MenuLabel>
+            <For each={cloud()}>
+              {(provider) => (
+                <ProviderOption
+                  id={provider.id}
+                  label={provider.label}
+                  select={() => props.add(provider.id)}
+                />
+              )}
+            </For>
+          </Show>
+          <MenuLabel class="px-2 text-[10px] tracking-wide text-muted-foreground uppercase">
+            
+            {t("Local & custom")}
+          </MenuLabel>
+          <For each={local()}>
+            {(provider) => (
+              <ProviderOption
+                id={provider.id}
+                label={provider.label}
+                select={() => props.add(provider.id)}
+              />
+            )}
+          </For>
+          <ProviderOption
+            id="openai-compatible"
+            label={t("OpenAI Compatible")}
+            select={props.addEndpoint}
+          />
+        </>
+      )}
+    </ModelMenu>
+  );
+}
+
+export function ModelsSection() {
+  const settings = useSettings();
+  const prefs = () => settings.prefs;
+  const [adding, setAdding] = createSignal<ReadonlySet<ProviderId>>(new Set());
+  const [busy, setBusy] = createSignal<ReadonlySet<string>>(new Set());
+  const operations = new Set<string>();
+  const credentials = useCredentials(() =>
+    JSON.stringify([
+      ...PROVIDER_ACCOUNTS,
+      ...prefs()
+        .customEndpoints.map((endpoint) => endpointAccount(endpoint.id))
+        .sort(),
+    ]),
+  );
+
+  const configured = createMemo(
+    () =>
+      new Set(
+        PROVIDERS.filter(({ id, keyringAccount }) => {
+          const meta = localMeta(id);
+          if (id === "openai-compatible") {
+            return !!(
+              prefs().openaiCompatibleBaseURL.trim() &&
+              prefs().openaiCompatibleModelId.trim()
+            );
+          }
+          if (meta && !prefs()[meta.model].trim()) return false;
+          return !providerNeedsKey(id) || !!credentials.masked(keyringAccount);
+        }).map((provider) => provider.id),
+      ),
+  );
+  const visible = createMemo(() =>
+    ADDABLE.filter(({ id }) => configured().has(id) || adding().has(id)),
+  );
+  const addable = createMemo(() =>
+    ADDABLE.filter((provider) => !visible().includes(provider)),
+  );
+
+  async function mutate(id: string, fn: () => Promise<unknown>) {
+    if (operations.has(id)) return;
+    operations.add(id);
+    setBusy(new Set(operations));
+    try {
+      await fn();
+    } finally {
+      operations.delete(id);
+      setBusy(new Set(operations));
+    }
+  }
+
+  async function clearCredential(
+    account: string,
+    cleanup?: () => Promise<unknown>,
+  ) {
+    try {
+      await credentials.clear(account);
+    } catch (error) {
+      toast.error(t("Could not remove credential"), {
+        description: String(error),
+      });
+      return;
+    }
+    try {
+      await cleanup?.();
+    } catch (error) {
+      const detail =
+        error && typeof error === "object" && "store" in error
+          ? String(error.store)
+          : String(error);
+      toast.error(t("Credential removed; settings may be incomplete"), {
+        description: detail,
+      });
+    }
+  }
+
+  function credential(id: string, account: string) {
+    return {
+      get masked() {
+        return credentials.masked(account);
+      },
+      save: (value: string) =>
+        mutate(id, () => credentials.save(account, value)),
+      clear: () =>
+        settings.submit(() => mutate(id, () => clearCredential(account))),
+    };
+  }
+
+  function removeProvider(provider: ProviderInfo) {
+    const cleanup = async () => {
+      const meta = localMeta(provider.id);
+      if (meta) await settings.update({ [meta.model]: "" }, true, null);
+      setAdding((current) => {
+        const next = new Set(current);
+        next.delete(provider.id);
+        return next;
+      });
+    };
+    return settings.run(() =>
+      mutate(provider.id, () =>
+        providerSupportsKey(provider.id)
+          ? clearCredential(provider.keyringAccount, cleanup)
+          : cleanup(),
+      ),
+    );
+  }
+
+  function editEndpoint(id: string, edit: EndpointEdit) {
+    return settings.run(() =>
+      settingsCommands.settingsEditEndpoint(id, edit, false),
+    );
+  }
+
+  function removeEndpoint(id: string) {
+    return settings.run(() =>
+      mutate(id, () =>
+        clearCredential(endpointAccount(id), () =>
+          settingsCommands.settingsEditEndpoint(id, { kind: "remove" }, true),
+        ),
+      ),
+    );
+  }
+
+  return (
+    <Show when={credentials.ready()} fallback={<LoadingNote />}>
+      <div class="flex flex-col gap-6">
+        <SectionHeader
+          title={t("Models and keys")}
+          description={t("For Ask Terax, code completion and voice. Agents use their own sign-in.")}
+        />
+        <Defaults configured={configured()} />
+        <VoiceInput configured={configured()} />
+        <SettingGroup
+          title={t("Providers and API keys")}
+          setting="models.providers"
+          bare
+          action={
+            <AddProvider
+              providers={addable()}
+              add={(id) => setAdding((current) => new Set(current).add(id))}
+              addEndpoint={() =>
+                void editEndpoint(crypto.randomUUID().slice(0, 8), {
+                  kind: "add",
+                })
+              }
+            />
+          }
+        >
+          <Show
+            when={visible().length || prefs().customEndpoints.length}
+            fallback={
+              <p class="rounded-lg border border-border/60 bg-card/60 px-3.5 py-3 text-[12px] text-muted-foreground">
+                
+                {t("None connected. Add one to use the assistant. Agents such as Claude Code work without it.")}
+              </p>
+            }
+          >
+            <div class="flex flex-col gap-2">
+              <For each={visible()}>
+                {(provider) => (
+                  <ProviderCard
+                    provider={provider}
+                    configured={configured().has(provider.id)}
+                    credential={credential(
+                      provider.id,
+                      provider.keyringAccount,
+                    )}
+                    remove={() => void removeProvider(provider).catch(() => {})}
+                    busy={busy().has(provider.id)}
+                  />
+                )}
+              </For>
+              <For
+                each={prefs().customEndpoints}
+                keyed={(endpoint) => endpoint.id}
+              >
+                {(endpoint) => (
+                  <EndpointCard
+                    endpoint={endpoint()}
+                    credential={credential(
+                      endpoint().id,
+                      endpointAccount(endpoint().id),
+                    )}
+                    save={(edit) => editEndpoint(endpoint().id, edit)}
+                    remove={() =>
+                      void removeEndpoint(endpoint().id).catch(() => {})
+                    }
+                    busy={busy().has(endpoint().id)}
+                  />
+                )}
+              </For>
+            </div>
+          </Show>
+        </SettingGroup>
+      </div>
+    </Show>
+  );
+}
