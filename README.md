@@ -14,7 +14,7 @@
   <p>
     <img src="https://img.shields.io/badge/版本-v1.0.1--cn-blue" alt="版本" />
     <img src="https://img.shields.io/badge/协议-Apache--2.0-green" alt="协议" />
-    <img src="https://img.shields.io/badge/平台-Windows%20x64-lightgrey" alt="平台" />
+    <img src="https://img.shields.io/badge/平台-Windows%20%7C%20Linux-lightgrey" alt="平台" />
   </p>
 </div>
 
@@ -43,10 +43,12 @@
 | 文件 | 说明 |
 |------|------|
 | `Terax_1.0.1-cn_x64-setup.exe` | Windows x64 安装包（NSIS，推荐） |
-| `Terax.exe` | Windows x64 便携版主程序 |
-| `terax-cli.exe` | 命令行辅助程序（便携版请与 `Terax.exe` 放在同一目录） |
+| `Terax_1.0.1-cn_x64_en-US.msi` | Windows x64 MSI 安装包 |
+| `Terax_1.0.1-cn_amd64.AppImage` | Linux x86_64 AppImage |
+| `Terax_1.0.1-cn_amd64.deb` | Linux Debian / Ubuntu 安装包 |
+| `Terax-1.0.1-cn-1.x86_64.rpm` | Linux Fedora / RHEL 安装包 |
 
-> 当前版本仅提供 Windows x64 构建；其他平台请参考[原项目](https://github.com/crynta/terax-ai)或从源码构建。
+> 当前版本由 GitHub Actions 自动构建，提供 Windows x64 与 Linux x86_64 共 5 个安装包。
 
 ## 项目简介
 
@@ -152,20 +154,18 @@ Terax 是一款开源轻量级、终端优先的 AI 原生开发环境 (ADE)，�
 
 ### Windows 安装
 
-**安装版**
+1. 运行 `Terax_1.0.1-cn_x64-setup.exe` 或 `Terax_1.0.1-cn_x64_en-US.msi`，按向导完成安装。
+2. 需要 Microsoft Edge WebView2 Runtime（Windows 11 通常已自带）。
 
-1. 运行 `Terax_1.0.1-cn_x64-setup.exe`。
-2. 按向导完成安装并启动 Terax。
+### Linux 安装
 
-**便携版**
-
-1. 下载 `Terax.exe` 和 `terax-cli.exe`，放在同一目录。
-2. 运行 `Terax.exe`。
-3. 需要已安装 Microsoft Edge WebView2 Runtime（Windows 11 通常已自带）。
+- **Debian / Ubuntu**：`sudo apt install ./Terax_1.0.1-cn_amd64.deb`
+- **Fedora / RHEL**：`sudo dnf install ./Terax-1.0.1-cn-1.x86_64.rpm`
+- **AppImage**：`chmod +x Terax_1.0.1-cn_amd64.AppImage` 后直接运行；若系统无 FUSE，可尝试 `./Terax_1.0.1-cn_amd64.AppImage --appimage-extract-and-run`。AppImage 已移除内置 `libwayland-*`，会优先使用系统库。
 
 **注意事项**
 
-- 本版本未进行代码签名，首次运行可能出现“Windows 已保护你的电脑”，点击**更多信息** → **仍要运行**。
+- 本版本未进行代码签名，Windows 首次运行可能出现“Windows 已保护你的电脑”，点击**更多信息** → **仍要运行**。
 - 若安装器提示 `Error writing temporary file`，请确认 `%TEMP%` / `%TMP%` 指向可写目录。
 - 当前不包含自动更新签名产物（`latest.json`），后续版本请手动从 Releases 下载。
 - 默认 Shell 检测顺序：`pwsh.exe` (PowerShell 7+) → `powershell.exe` (Windows PowerShell 5.1) → `cmd.exe`。
