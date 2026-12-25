@@ -1,4 +1,4 @@
-<div align="center">
+﻿<div align="center">
   <img src="public/logo.png" width="144" height="144" alt="Terax" />
   <h1>Terax 中文版</h1>
 
@@ -12,9 +12,9 @@
   </p>
 
   <p>
-    <img src="https://img.shields.io/badge/版本-v0.9.0--cn-blue" alt="版本" />
+    <img src="https://img.shields.io/badge/版本-v1.0.1--cn-blue" alt="版本" />
     <img src="https://img.shields.io/badge/协议-Apache--2.0-green" alt="协议" />
-    <img src="https://img.shields.io/badge/平台-Windows%20%7C%20Linux-lightgrey" alt="平台" />
+    <img src="https://img.shields.io/badge/平台-Windows%20x64-lightgrey" alt="平台" />
   </p>
 </div>
 
@@ -38,12 +38,15 @@
 
 ## 下载
 
-前往 [Releases](https://github.com/JackalEthen/terax-ai-cn/releases) 页面下载最新安装包。
+前往 [Releases](https://github.com/JackalEthen/terax-ai-cn/releases/tag/v1.0.1-cn) 页面下载 `v1.0.1-cn`。
 
-| 平台 | 格式 |
+| 文件 | 说明 |
 |------|------|
-| **Windows** | `.exe`（安装包）、`.msi` |
-| **Linux** | `.AppImage`、`.deb`、`.rpm` |
+| `Terax_1.0.1-cn_x64-setup.exe` | Windows x64 安装包（NSIS，推荐） |
+| `Terax.exe` | Windows x64 便携版主程序 |
+| `terax-cli.exe` | 命令行辅助程序（便携版请与 `Terax.exe` 放在同一目录） |
+
+> 当前版本仅提供 Windows x64 构建；其他平台请参考[原项目](https://github.com/crynta/terax-ai)或从源码构建。
 
 ## 项目简介
 
@@ -134,31 +137,39 @@ Terax 是一款开源轻量级、终端优先的 AI 原生开发环境 (ADE)，�
 
 ### 品质
 
-- 轻量快速（约 7-8 MB 打包体积）
+- 轻量快速（Windows 安装包约 11 MB）
 - API 密钥存储在系统密钥链中
 - 无遥测，无需账号
 
 ## 安装
 
-前往 [Releases](https://github.com/JackalEthen/terax-ai-cn/releases) 页面下载安装包。
+前往 [Releases](https://github.com/JackalEthen/terax-ai-cn/releases) 页面下载对应文件。
 
 | 版本 | 说明 |
 |------|------|
-| **v1.0.1-cn**（当前） | 基于上游 v1.0.1 |
+| **v1.0.1-cn**（当前） | 基于上游 v1.0.1，提供 Windows x64 安装版和便携版 |
 | 历史 | 见 [Releases](https://github.com/JackalEthen/terax-ai-cn/releases) |
 
-### Windows 注意事项
+### Windows 安装
 
-- 首次启动时 Windows 会显示"Windows 已保护你的电脑"，因为 Terax 尚未进行代码签名。点击**更多信息**，然后选择**仍要运行**。
+**安装版**
+
+1. 运行 `Terax_1.0.1-cn_x64-setup.exe`。
+2. 按向导完成安装并启动 Terax。
+
+**便携版**
+
+1. 下载 `Terax.exe` 和 `terax-cli.exe`，放在同一目录。
+2. 运行 `Terax.exe`。
+3. 需要已安装 Microsoft Edge WebView2 Runtime（Windows 11 通常已自带）。
+
+**注意事项**
+
+- 本版本未进行代码签名，首次运行可能出现“Windows 已保护你的电脑”，点击**更多信息** → **仍要运行**。
+- 若安装器提示 `Error writing temporary file`，请确认 `%TEMP%` / `%TMP%` 指向可写目录。
+- 当前不包含自动更新签名产物（`latest.json`），后续版本请手动从 Releases 下载。
 - 默认 Shell 检测顺序：`pwsh.exe` (PowerShell 7+) → `powershell.exe` (Windows PowerShell 5.1) → `cmd.exe`。
 - WSL 是一等公民的工作区环境，而非包装的子进程。
-
-### Linux 注意事项
-
-- **Arch / AUR：** `yay -S terax-bin`（或 `paru` 等），跟踪最新版本
-- **AppImage：** 需 FUSE，如无法运行尝试 `./Terax_*.AppImage --appimage-extract-and-run`
-- **Wayland 渲染异常：** 尝试 `WEBKIT_DISABLE_DMABUF_RENDERER=1`
-- `.deb` / `.rpm` 链接系统 GTK 栈，通常渲染更流畅
 
 ## 配置 AI
 
